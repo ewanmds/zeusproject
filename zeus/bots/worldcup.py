@@ -2447,7 +2447,7 @@ class HyperliquidSpreadBot:
                     # that is the open/cancel loop at an unchanged price.
                     st.pending_reprices.pop(side, None)
                     continue
-                if not req and buy and passive:
+                if not req and buy and passive and self.cfg.worldcup:
                     # No replacement bid: an entry gate (wide Auto spread,
                     # temporary funding or dust cap) paused new quotes. Pulling
                     # the passive bid does not reduce risk and only loses queue;
