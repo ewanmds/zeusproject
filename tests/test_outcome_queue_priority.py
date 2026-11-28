@@ -164,6 +164,34 @@ class QueuePriorityTests(unittest.TestCase):
         self.assertEqual(st.ask_oid, 123)
         self.assertEqual(bot.stats.cancels_sent, 0)
 
+    def test_transient_empty_plan_keeps_the_resting_bid(self):
+        bot, st, raw, now = self.fixture(buy=True)
+        with patch.object(bot, 'bilateral_requests', return_value={}):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        raw.order.assert_not_called()
+        self.assertEqual(st.bid_oid, 123)
+        self.assertIn('keep bid', st.last_action)
+
+    def test_wide_auto_spread_keeps_the_resting_bid_but_blocks_new_bids(self):
+        bot, st, raw, now = self.fixture(buy=True)
+        with patch('zeus.bots.worldcup.time.time', return_value=now):
+            st.update_bbo(.69879, .70000)  # 17.3 bps > 10 bps Auto entry gate
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        raw.order.assert_not_called()
+        self.assertEqual(st.bid_oid, 123)
+        self.assertEqual(st.quoted_bid, .69879)
+        self.assertIn('keep bid', st.last_action)
+
+    def test_empty_plan_during_a_rotation_still_cancels_the_bid(self):
+        bot, st, raw, now = self.fixture(buy=True)
+        bot.exit_reason = 'low executed $/min'
+        with patch.object(bot, 'bilateral_requests', return_value={}):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
+        self.assertEqual(st.last_cancel['reason'], 'drain')
+
     def test_low_fill_rotation_keeps_a_fresh_ask_during_a_flicker(self):
         bot, st, raw, now = self.fixture()
         bot.exit_reason = 'low executed $/min'

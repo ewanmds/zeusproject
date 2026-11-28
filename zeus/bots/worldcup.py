@@ -2447,6 +2447,22 @@ class HyperliquidSpreadBot:
                     # that is the open/cancel loop at an unchanged price.
                     st.pending_reprices.pop(side, None)
                     continue
+                if not req and buy and passive:
+                    # No replacement bid: an entry gate (wide Auto spread,
+                    # temporary funding or dust cap) paused new quotes. Pulling
+                    # the passive bid does not reduce risk and only loses queue;
+                    # a wide spread is favorable to a maker. Keep it unless a
+                    # real exit/risk or the position cap requires a cancel.
+                    remaining = (abs(self.cfg.max_position_usd)
+                                 - st.position * max(st.mid, st.bid))
+                    within_cap = st.bid_quantity * st.quoted_bid <= remaining + 1e-9
+                    if (not self.rotation_requested()
+                            and not self.risk_block_reason(st, closing_inventory=True)
+                            and not self.dust_cap_reason(st)
+                            and within_cap):
+                        st.pending_reprices.pop(side, None)
+                        st.last_action = "keep bid: entry gate paused"
+                        return
                 # Normal repricing preserves queue age. Budget/risk/drain pulls
                 # bypass this hold, as do quotes which are no longer passive.
                 urgent_sell = not buy and bool(self.rotation_requested()
