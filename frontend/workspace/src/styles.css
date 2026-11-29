@@ -161,11 +161,10 @@ small {
   position: sticky;
   top: 0;
   z-index: 20;
-  transition: height .2s ease, background .2s ease, box-shadow .2s ease;
+  transition: background-color 180ms ease-out, box-shadow 180ms ease-out;
 }
 @media (min-width: 721px) {
   .header.is-scrolled {
-    height: 72px;
     background: rgba(9, 13, 22, 0.985);
     box-shadow: 0 14px 34px rgba(0, 0, 0, 0.24);
   }
@@ -229,11 +228,6 @@ small {
   color: var(--text);
   background: rgba(255, 255, 255, 0.035);
 }
-.nav a.active {
-  background: var(--purple-action);
-  color: white;
-  box-shadow: 0 2px 12px rgba(139, 92, 246, 0.24);
-}
 .header-actions {
   display: flex;
   align-items: center;
@@ -279,13 +273,9 @@ small {
     background-color 150ms,
     border-color 150ms,
     box-shadow 180ms,
-    transform 150ms;
+    scale 150ms var(--ease);
   color: white;
   background: transparent;
-}
-.button:not(:disabled):active,
-.strategy-card:active {
-  transform: scale(0.98);
 }
 .button.primary {
   background: var(--purple-action);
@@ -461,7 +451,7 @@ small {
   transition:
     background-color 180ms,
     border-color 180ms,
-    transform 150ms;
+    scale 150ms var(--ease);
   min-width: 0;
 }
 .strategy-card:hover {
@@ -1479,15 +1469,12 @@ tbody tr:last-child td {
   max-height: calc(100dvh - 40px);
   overflow-y: auto;
   box-shadow: 0 30px 120px rgba(0, 0, 0, 0.6);
-  animation: modal-in 220ms var(--ease);
 }
 .modal.wide {
   width: min(620px, calc(100vw - 32px));
 }
 .modal::backdrop {
   background: rgba(3, 6, 12, 0.72);
-  backdrop-filter: blur(7px);
-  animation: backdrop-in 180ms;
 }
 .modal-head {
   display: flex;
@@ -1782,24 +1769,6 @@ tbody tr:last-child td {
     transform: translateY(0);
   }
 }
-@keyframes modal-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-@keyframes backdrop-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -2011,11 +1980,6 @@ tbody tr:last-child td {
   .nav a svg {
     width: 19px;
     height: 19px;
-  }
-  .nav a.active {
-    color: #c5aff8;
-    background: rgba(139, 92, 246, 0.09);
-    box-shadow: none;
   }
   .nav .count {
     position: absolute;

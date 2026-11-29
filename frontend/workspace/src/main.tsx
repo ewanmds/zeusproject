@@ -2,12 +2,14 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { I18nProvider } from "./i18n";
+import { WorkspaceMotion } from "./components/WorkspaceMotion";
 import "./tokens.css";
 import "./shadcn.css";
 import "./styles.css";
 import "./brand.css";
 import "./components.css";
 import "./landing.css";
+import "./motion.css";
 class Boundary extends React.Component<
   { children: React.ReactNode },
   { failed: boolean }
@@ -37,7 +39,9 @@ class Boundary extends React.Component<
 createRoot(document.getElementById("root")!).render(
   <Boundary>
     <I18nProvider>
-      <App />
+      <WorkspaceMotion>
+        <App />
+      </WorkspaceMotion>
     </I18nProvider>
   </Boundary>,
 );

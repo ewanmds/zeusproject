@@ -43,9 +43,6 @@ export interface PerformanceProps {
   period: number;
   setPeriod: Setter<number>;
   history: Session[];
-  volume: number | null;
-  net: number | null;
-  sum: (field: "volume_usd" | "net_pnl" | "fees" | "fills") => number | null;
   setWalletModal: Setter<boolean>;
 }
 export interface AccountProps {

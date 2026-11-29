@@ -15,9 +15,8 @@ import {
 } from "../presentation/performance";
 import type { PerformanceProps } from "../viewTypes";
 
-const PerformanceCharts = lazy(
-  () => import("../components/workspace/PerformanceCharts"),
-);
+export const preloadCharts = () => import("../components/workspace/PerformanceCharts");
+const PerformanceCharts = lazy(preloadCharts);
 
 const periods = [1, 7, 30, 90].map((n) => ({
   value: n,

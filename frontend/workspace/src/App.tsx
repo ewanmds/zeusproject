@@ -2,7 +2,7 @@ import { strategies, nav, initial } from "./config";
 import { RunView } from "./views/RunView";
 import { LandingView } from "./views/LandingView";
 
-import { lazy, Suspense, useEffect, useState, useRef } from "react";
+import { lazy, Suspense, useEffect, useState, useRef, useMemo } from "react";
 import { api, usd, short } from "./data";
 import { useWorkspace } from "./useWorkspace";
 import { signAgentApproval } from "./authorization";
@@ -14,16 +14,16 @@ import { activeSessionCount, sessionVisible } from "./presentation/session";
 import { launchPayload, formBlockReason } from "./presentation/launch";
 import { useI18n } from "./i18n";
 import { NavDock } from "./components/layout";
+import { WorkspacePane } from "./components/WorkspaceMotion";
 import { Kbd } from "./components/fields";
 import { useMobile } from "./components/Dialog";
 import { InlineAlert, Notification, Skeleton } from "./components/feedback";
 
-const SessionsView = lazy(() =>
-  import("./views/SessionsView").then((m) => ({ default: m.SessionsView })),
-);
-const AccountView = lazy(() =>
-  import("./views/AccountView").then((m) => ({ default: m.AccountView })),
-);
+const loadSessions = () => import("./views/SessionsView");
+const loadAccount = () => import("./views/AccountView");
+const loadPerformance = () => import("./views/PerformanceView");
+const SessionsView = lazy(() => loadSessions().then((m) => ({ default: m.SessionsView })));
+const AccountView = lazy(() => loadAccount().then((m) => ({ default: m.AccountView })));
 const ProfileDropdown = lazy(() =>
   import("./components/workspace/WalletPanel").then((m) => ({
     default: m.ProfileDropdown,
@@ -35,10 +35,20 @@ const SessionDetails = lazy(() =>
   })),
 );
 const PerformanceView = lazy(() =>
-  import("./views/PerformanceView").then((module) => ({
+  loadPerformance().then((module) => ({
     default: module.PerformanceView,
   })),
 );
+function preloadView(view: View) {
+  const promise = view === "sessions" ? loadSessions()
+    : view === "account" ? loadAccount()
+    : view === "performance" ? loadPerformance().then((module) => module.preloadCharts())
+    : null;
+  void promise?.catch(() => {}); // A speculative import never blocks navigation.
+}
+
+const EMPTY_SESSIONS: Session[] = [];
+
 export default function App() {
   const w = useWorkspace();
   const [view, setView] = useState<View>(() => {
@@ -59,6 +69,7 @@ export default function App() {
   const [selected, setSelected] = useState<Session | null>(null);
   const [pendingStops, setPendingStops] = useState<Record<string, number>>({});
   const stopRequests = useRef(new Set<string>());
+  const mainRef = useRef<HTMLElement>(null);
   const [scrolled, setScrolled] = useState(false);
   const [filter, setFilter] = useState("active"),
     [period, setPeriod] = useState(7),
@@ -72,7 +83,7 @@ export default function App() {
   const owner = w.identity?.wallet;
   const currentOwner = useRef(owner);
   currentOwner.current = owner;
-  const sessions = w.snapshot?.sessions || [];
+  const sessions = w.snapshot?.sessions ?? EMPTY_SESSIONS;
   const { t } = useI18n();
   const metrics = w.snapshot?.metrics;
   // Compare only client-side clocks: published_at comes from the server, and
@@ -92,20 +103,29 @@ export default function App() {
   useEffect(() => {
     const change = () => {
       const target = location.hash.slice(1);
+      if (target === "main") return;
       setView(nav.some((n) => n.id === target) ? (target as View) : "run");
     };
     window.addEventListener("hashchange", change);
     return () => window.removeEventListener("hashchange", change);
   }, []);
-  function navigate(v: View) {
-    location.hash = v;
+  useEffect(() => {
+    if (!owner) return;
+    const preload = () => {
+      preloadView("sessions");
+      preloadView("account");
+    };
+    const id = window.requestIdleCallback?.(preload);
+    if (id != null) return () => window.cancelIdleCallback(id);
+    const timer = window.setTimeout(preload, 1000);
+    return () => window.clearTimeout(timer);
+  }, [owner]);
+  function navigate(v: View, moveFocus = false) {
+    preloadView(v);
+    if (location.hash !== "#" + v) window.history.pushState(null, "", "#" + v);
     setView(v);
-    window.scrollTo({
-      top: 0,
-      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "instant"
-        : "smooth",
-    });
+    window.scrollTo({ top: 0, behavior: "instant" });
+    if (moveFocus) mainRef.current?.focus({ preventScroll: true });
   }
   useEffect(() => {
     setNotice("");
@@ -223,7 +243,7 @@ export default function App() {
         )[event.key];
         if (target) {
           event.preventDefault();
-          navigate(target);
+          navigate(target, true);
         }
       }
       prefix = event.key === "g" ? Date.now() : 0;
@@ -418,20 +438,19 @@ export default function App() {
   };
   const ready =
     (w.balance?.agent?.status ?? w.identity?.agent?.status) === "ready";
-  const filtered = sessions.filter(
-    (s) => !pendingStops[s.id] && sessionVisible(s, filter),
+  const filtered = useMemo(
+    () => view === "sessions"
+      ? sessions.filter((s) => !pendingStops[s.id] && sessionVisible(s, filter))
+      : EMPTY_SESSIONS,
+    [view, sessions, pendingStops, filter],
   );
-  const activeCount = activeSessionCount(sessions, pendingStops);
-  const history = sessions.filter(
-    (s) => s.started >= now / 1000 - period * 86400,
+  const activeCount = useMemo(() => activeSessionCount(sessions, pendingStops), [sessions, pendingStops]);
+  const history = useMemo(
+    () => view === "performance"
+      ? sessions.filter((s) => s.started >= now / 1000 - period * 86400)
+      : EMPTY_SESSIONS,
+    [view, sessions, now, period],
   );
-  const sum = (field: "volume_usd" | "fees" | "net_pnl" | "fills") =>
-    w.snapshot &&
-    history.every((s) => s.accounting_complete && s[field] != null)
-      ? history.reduce((n, s) => n + (s[field] || 0), 0)
-      : null;
-  const volume = sum("volume_usd"),
-    net = sum("net_pnl");
   const [showHelp, setShowHelp] = useState(false);
   const viewProps = {
     w,
@@ -469,9 +488,6 @@ export default function App() {
     period,
     setPeriod,
     history,
-    volume,
-    net,
-    sum,
     authorize,
   };
   const detail = selected
@@ -487,7 +503,10 @@ export default function App() {
 
   return (
     <>
-      <a className="skip" href="#main">
+      <a className="skip" href="#main" onClick={(event) => {
+        event.preventDefault();
+        mainRef.current?.focus();
+      }}>
         {t("header.skipToContent")}
       </a>
       <header className={"header" + (scrolled ? " is-scrolled" : "")}>
@@ -497,7 +516,9 @@ export default function App() {
             Zeus<span className="brand-sub">{t("header.brandSub")}</span>
           </span>
         </a>
-        {owner && <NavDock view={view} active={activeCount} />}
+        {owner && (
+          <NavDock view={view} active={activeCount} onNavigate={navigate} preload={preloadView} />
+        )}
         <div className="header-actions">
           {owner ? (
             <>
@@ -538,7 +559,7 @@ export default function App() {
           )}
         </div>
       </header>
-      <main id="main" className={"main view-" + view}>
+      <main id="main" ref={mainRef} tabIndex={-1} className={"main view-" + view}>
         {w.error && (
           <InlineAlert tone="warning" onClose={() => w.setError("")}>
             {w.error}
@@ -550,24 +571,14 @@ export default function App() {
             onHelp={() => setShowHelp(true)}
           />
         ) : (
-          <>
-            {view === "run" && <RunView {...viewProps} />}
-            {view === "sessions" && (
-              <Suspense fallback={<Skeleton />}>
-                <SessionsView {...viewProps} />
-              </Suspense>
-            )}
-            {view === "performance" && (
-              <Suspense fallback={<Skeleton />}>
-                <PerformanceView {...viewProps} />
-              </Suspense>
-            )}
-            {view === "account" && (
-              <Suspense fallback={<Skeleton />}>
-                <AccountView {...viewProps} />
-              </Suspense>
-            )}
-          </>
+          <Suspense fallback={<div className="workspace-pane"><Skeleton /></div>}>
+            <WorkspacePane view={view}>
+              {view === "run" && <RunView {...viewProps} />}
+              {view === "sessions" && <SessionsView {...viewProps} />}
+              {view === "performance" && <PerformanceView {...viewProps} />}
+              {view === "account" && <AccountView {...viewProps} />}
+            </WorkspacePane>
+          </Suspense>
         )}
         <footer className="page-footer">
           <span>

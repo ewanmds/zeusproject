@@ -10,6 +10,7 @@ export function Dialog({
   wide = false,
   variant = "dialog",
   locked = false,
+  closeLabel,
 }: {
   title: string;
   children: ReactNode;
@@ -17,18 +18,34 @@ export function Dialog({
   wide?: boolean;
   variant?: "dialog" | "sheet" | "alert";
   locked?: boolean;
+  closeLabel?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const [closing, setClosing] = useState(false);
+  const closeTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
+    const dialog = ref.current;
     const old = document.activeElement as HTMLElement | null;
-    ref.current?.showModal();
+    dialog?.showModal();
     return () => {
+      window.clearTimeout(closeTimer.current);
+      dialog?.close();
       if (old?.isConnected) old.focus({ preventScroll: true });
     };
   }, []);
+  function dismiss() {
+    if (locked || closeTimer.current !== undefined) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      onClose();
+      return;
+    }
+    setClosing(true);
+    closeTimer.current = window.setTimeout(onClose, 130);
+  }
   return (
     <dialog
       ref={ref}
+      data-closing={closing || undefined}
       className={
         "modal " +
         (wide ? "wide " : "") +
@@ -45,19 +62,30 @@ export function Dialog({
       }
       onCancel={(e) => {
         e.preventDefault();
-        if (!locked) onClose();
+        dismiss();
       }}
       onClick={(e) => {
         const box = e.currentTarget.getBoundingClientRect();
         if (
           e.target === e.currentTarget &&
-          !locked &&
           (e.clientX < box.left ||
             e.clientX > box.right ||
             e.clientY < box.top ||
             e.clientY > box.bottom)
         )
-          onClose();
+          dismiss();
+      }}
+      onClickCapture={(e) => {
+        if (closing) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+      onSubmitCapture={(e) => {
+        if (closing) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
       }}
     >
       {variant === "sheet" && (
@@ -69,7 +97,7 @@ export function Dialog({
         </div>
         <button
           className="icon-btn"
-          onClick={onClose}
+          onClick={dismiss}
           disabled={locked}
           aria-label="Fermer"
         >
@@ -77,6 +105,11 @@ export function Dialog({
         </button>
       </div>
       {children}
+      {closeLabel && (
+        <button type="button" className="button primary full" onClick={dismiss} disabled={locked}>
+          {closeLabel}
+        </button>
+      )}
     </dialog>
   );
 }
@@ -122,14 +155,12 @@ export function ResponsiveOptions({
           {summary}
         </button>
         {open && (
-          <Sheet title="Options de session" onClose={() => setOpen(false)}>
+          <Sheet
+            title="Options de session"
+            closeLabel="Terminer les réglages"
+            onClose={() => setOpen(false)}
+          >
             {children}
-            <button
-              className="button primary full"
-              onClick={() => setOpen(false)}
-            >
-              Terminer les réglages
-            </button>
           </Sheet>
         )}
       </>
