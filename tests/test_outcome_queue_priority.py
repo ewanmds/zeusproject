@@ -186,10 +186,11 @@ class QueuePriorityTests(unittest.TestCase):
         self.assertEqual(st.quoted_bid, .69879)
         self.assertIn('keep bid', st.last_action)
 
-    def test_one_tick_normal_quote_move_is_ignored_inside_one_bps(self):
+    def test_configured_band_can_hold_a_one_tick_move(self):
         for buy in (True, False):
             with self.subTest(buy=buy):
                 bot, st, raw, now = self.fixture(buy=buy)
+                bot.cfg.maker_reprice_min_bps = 1.0
                 with patch('zeus.bots.worldcup.time.time', return_value=now):
                     if buy:
                         st.update_bbo(.69880, .69890)
@@ -238,6 +239,7 @@ class QueuePriorityTests(unittest.TestCase):
     def test_low_fill_rotation_freezes_the_ask_inside_the_configured_band(self):
         bot, st, raw, now = self.fixture()
         bot.exit_reason = 'low executed $/min'
+        bot.cfg.maker_drain_reprice_min_bps = 3.0
         st.ask_order_ts = now - 48
         with patch('zeus.bots.worldcup.time.time', return_value=now):
             st.update_bbo(.69868, .69875)  # 0.57 bps below the resting ask
