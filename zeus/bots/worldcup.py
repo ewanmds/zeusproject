@@ -300,8 +300,8 @@ class BotConfig:
     maker_opening_rest_sec: float = 2.0  # Preserve opening queue; risk pulls/exits bypass.
     maker_requote_delay_sec: float = .05  # Confirmed normal cancels still require fresh account reconciliation.
     maker_reprice_confirm_sec: float = .25  # Ignore brief passive-price flicker; risk pulls bypass.
-    maker_reprice_min_bps: float = 2.0  # Keep a quote until its target improves this much.
-    maker_drain_reprice_min_bps: float = 3.0  # Exit asks get a slightly wider anti-chase band.
+    maker_reprice_min_bps: float = 1.0  # Keep a quote until its target improves this much.
+    maker_drain_reprice_min_bps: float = 1.0  # Exit asks use the same one-bps anti-chase band.
     maker_spread_pct: Optional[float] = None  # Total quote spread in percent; None keeps CLI offset pricing.
     auto_max_spread_bps: Optional[float] = None
     two_sided: bool = False
