@@ -204,6 +204,7 @@ class QueuePriorityTests(unittest.TestCase):
     def test_low_fill_rotation_confirms_a_better_ask_before_canceling(self):
         bot, st, raw, now = self.fixture()
         bot.exit_reason = 'low executed $/min'
+        bot.cfg.maker_drain_reprice_min_bps = 0.0  # exercise confirmation, not the freeze
         with patch('zeus.bots.worldcup.time.time', return_value=now):
             st.update_bbo(.69868, .69878)
             bot.place_bilateral(st)
@@ -215,6 +216,24 @@ class QueuePriorityTests(unittest.TestCase):
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_called_once()
         self.assertEqual(st.last_cancel['reason'], 'drain')
+
+    def test_low_fill_rotation_freezes_the_ask_inside_three_bps(self):
+        bot, st, raw, now = self.fixture()
+        bot.exit_reason = 'low executed $/min'
+        st.ask_order_ts = now - 48
+        with patch('zeus.bots.worldcup.time.time', return_value=now):
+            st.update_bbo(.69868, .69875)  # 0.57 bps below the resting ask
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        raw.order.assert_not_called()
+        self.assertEqual(st.ask_oid, 123)
+        self.assertEqual(bot.stats.cancels_sent, 0)
+
+    def test_drain_reprice_tolerance_is_bounded(self):
+        bot, st, raw, now = self.fixture()
+        request = {'limit_px': .69875}
+        self.assertTrue(bot._resting_at_target(st, False, request, 3.0))
+        self.assertFalse(bot._resting_at_target(st, False, request, 0.1))
 
     def update(self, st, *, oid=123, size='100', timestamp=None):
         return {'data': [{'status': 'open', 'order': {'coin': '#101', 'side': 'B',
