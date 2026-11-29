@@ -252,9 +252,28 @@ class FlatRotationTests(unittest.TestCase):
                        config={'resume_exit': True, 'resume_trading': False})
             rotation.tick(now=now)
             group = rotation.groups['group']
-            self.assertFalse(group['cancelled'])
-            self.assertEqual(group['state'], 'finishing')
+            self.assertTrue(group['cancelled'])
+            self.assertEqual(group['state'], 'stopped')
             owner.start.assert_not_called()
+            rotation.close()
+
+    def test_recovered_rotation_requires_fresh_residual_proof_before_launch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rotation, owner, row, now = self.fixture(folder)
+            row.update(running=False, phase='stopped', cleanup_confirmed=True, stale=False,
+                       config={'resume_exit': True, 'resume_rotation_drain': True},
+                       residual_dust={'#101': {'qty': 13, 'notional': 9.8}})
+            group = rotation.groups['group']
+            group.update(state='draining', retry_at=0)
+            group['config']['resume_exit'] = True  # rebuilt from a recovered leg
+            owner.recheck_rotation_residual = Mock(side_effect=[RuntimeError('unknown price'), True])
+            with patch('zeus.outcome_flow.scanner.snapshot', return_value=self.scan(now)):
+                rotation.tick(now=now)
+                owner.start.assert_not_called()
+                rotation.tick(now=now+11)
+            self.assertEqual(owner.recheck_rotation_residual.call_count, 2)
+            owner.start.assert_called_once()
+            self.assertFalse(owner.start.call_args.args[0].resume_exit)
             rotation.close()
 
     def test_blocked_group_follows_a_recovered_worker_instead_of_draining(self):

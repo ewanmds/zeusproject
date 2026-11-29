@@ -3,6 +3,10 @@ import math
 from decimal import Decimal, InvalidOperation
 
 
+class OutcomeResidualSellable(RuntimeError):
+    """A recorded residual now meets the maker order minimum."""
+
+
 def attributable_inventory(info, account, symbol, owned_oids, started):
     """Sum only this session's fills, paging without silently truncating history.
 

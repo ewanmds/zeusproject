@@ -80,6 +80,8 @@ export interface Session {
   state: string;
   reason: string;
   exit_requested?: boolean;
+  exit_state?: "draining" | "residual" | "flat" | null;
+  auto_active?: boolean;
   stop_reason?: string;
   rotations: number;
   rank?: number | null;

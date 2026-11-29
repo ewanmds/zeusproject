@@ -38,7 +38,9 @@ def visible_session(row, kind):
     config = {k: cfg.get(k) for k in ('selection_mode', 'exec_mode', 'order_size_usd',
               'max_position_usd', 'outcome_side', 'strategy', 'offset_bps', 'auto_max_spread_bps',
               'session_duration_sec', 'target_volume_usd', 'session_expires_at', 'session_stop_loss_usd') if k in cfg}
-    reason = (row.get('error') or row.get('cleanup_error') or row.get('blocked_reason')
+    reason = (row.get('error') or row.get('cleanup_error')
+              or (row.get('auto_rotation_reason') if phase in {'rotating', 'blocked'} else None)
+              or row.get('blocked_reason')
               or row.get('recovery_error') or row.get('auto_rotation_reason') or row.get('stop_reason') or '')
     reason = safe_error(reason) if reason else ''
     if reason.startswith('Placement still unconfirmed'):
@@ -63,6 +65,8 @@ def visible_session(row, kind):
         'state': row.get('execution_state') or row.get('action') or phase,
         'reason': reason,
         'exit_requested': bool(row.get('exit_requested') or phase == 'draining'),
+        'exit_state': row.get('exit_state'),
+        'auto_active': bool(row.get('auto_active')),
         'stop_reason': row.get('stop_reason') or '',
         'rotations': row.get('auto_rotations', 0),
         'rank': row.get('auto_market_rank'),

@@ -191,7 +191,10 @@ class OutcomeSupervisor:
                     groups[key] = (path, record)
             for key, (path, record) in groups.items():
                 sid = record.get("session_id")
-                if not sid or record.get("cleanup_confirmed"):
+                if not sid:
+                    continue
+                if record.get("cleanup_confirmed"):
+                    self._restore_confirmed_rotation(record, key)
                     continue
                 info = procs.get(sid)
                 if info is not None and info["proc"].poll() is None:
@@ -253,19 +256,18 @@ class OutcomeSupervisor:
                 drain_file = stop_file.with_name("drain.json")
                 drain = read_json(drain_file) if drain_file.exists() else {}
                 drain = drain if isinstance(drain, dict) else {}
-                reason = str(meta.get("stop_reason") or drain.get("reason") or "")
+                terminal_drain = bool(drain.get("manual") or drain.get("session_finished"))
+                reason = str((drain.get("reason") if terminal_drain else meta.get("stop_reason"))
+                             or drain.get("reason") or "")
                 reason_l = reason.lower()
                 manual = bool(drain.get("manual")) or reason_l.startswith("manual stop")
                 risk_exit = reason_l.startswith(("session stop loss", "session take profit",
                                                  "inventory stop"))
-                rotation = reason_l.startswith("low executed")
+                rotation = (reason_l.startswith("low executed")
+                            and not (terminal_drain or manual_taker or stop_file.exists()))
                 resume_exit = bool((meta.get("config") or {}).get("resume_exit"))
-                if resume_exit or manual_taker or manual or risk_exit:
+                if rotation or resume_exit or manual_taker or manual or risk_exit:
                     exit_only = True
-                elif rotation:
-                    # A rotation drain must not end the logical session after a
-                    # restart: resume the same market in bid+ask and keep rotating.
-                    exit_only = False
                 else:
                     exit_only = bool(meta.get("exit_requested")) or bool(drain)
                 if manual and not exit_only:
@@ -297,6 +299,7 @@ class OutcomeSupervisor:
                                     "phase": "stopped", "can_start": True,
                                     "cleanup_error": "", "error": "",
                                     "pending_cloids": [],
+                                    **({"stop_reason": reason} if rotation else {}),
                                     "cleanup_note": "Compte vérifié à plat; session archivée automatiquement"})
                                 self._recovery.pop(sid, None)
                                 logging.getLogger(__name__).warning(
@@ -308,7 +311,9 @@ class OutcomeSupervisor:
                     self._recovery.pop(sid, None)
                     continue
                 try:
-                    if manual_taker:
+                    if rotation:
+                        self._resume(sid, exit_only=True, rotation_drain=drain)
+                    elif manual_taker:
                         self._resume(sid, exit_only=True, manual_taker=True)
                     else:
                         self._resume(sid, exit_only=exit_only)
@@ -326,6 +331,37 @@ class OutcomeSupervisor:
                     }
                     logging.getLogger(__name__).warning(
                         "Outcome auto-recovery %s failed (%s): %s", sid, failures, detail)
+
+    def _restore_confirmed_rotation(self, record, group_id):
+        stop = record.get("stop_file")
+        config = record.get("config") or {}
+        if (not stop or not config.get("auto_group_id")
+                or not str(record.get("stop_reason") or "").startswith("low executed")):
+            return
+        with self.rotation.lock:
+            if group_id in self.rotation.groups or Path(stop).exists():
+                return
+            try:
+                drain = read_json(Path(stop).with_name("drain.json"))
+            except (OSError, ValueError):
+                return
+            if (not isinstance(drain, dict) or not drain.get("recover_auto")
+                    or drain.get("manual") or drain.get("session_finished")):
+                return
+            self.rotation.register(
+                {"session_id": record["session_id"], "market": record["symbols"][0]},
+                config, group_id, draining=True)
+
+    def recheck_rotation_residual(self, record, group_id):
+        from zeus.outcome_stop import OutcomeResidualSellable
+        try:
+            self.manager._verify_session_flat(record)
+        except OutcomeResidualSellable:
+            drain = read_json(Path(record["stop_file"]).with_name("drain.json"))
+            self._resume(record["session_id"], exit_only=True, rotation_drain=drain,
+                         residual_group=group_id)
+            return False
+        return True
 
     def _restart_stuck(self, sid, record, info, now):
         """Kill a live but stalled worker; the next recovery tick resumes it."""
@@ -428,7 +464,11 @@ class OutcomeSupervisor:
                 if now - last_check < 60:
                     continue
                 try:
-                    verify(meta)
+                    proof_record = meta
+                    if (successor_confirmed and successor.get("residual_dust")
+                            and set(meta.get("owned_oids") or []).issubset(successor.get("owned_oids") or [])):
+                        proof_record = {**meta, "residual_dust": successor["residual_dust"]}
+                    verify(proof_record)
                 except Exception as exc:
                     detail = safe_error(exc)
                     self._recovery[sid] = {**state, "flat_check_at": now,
@@ -445,6 +485,10 @@ class OutcomeSupervisor:
                     if lineage_confirmed else
                     "Compte vérifié à plat; session archivée automatiquement")
             try:
+                if not meta.get("stop_reason") and (meta.get("config") or {}).get("auto_group_id"):
+                    drain = read_json(drain_path) if drain_path.exists() else {}
+                    if isinstance(drain, dict) and drain.get("recover_auto"):
+                        meta = {**meta, "stop_reason": str(drain.get("reason") or "")}
                 atomic_json(path, {
                     **meta, "cleanup_confirmed": True, "phase": "stopped",
                     "can_start": True, "cleanup_error": "", "error": "",
@@ -519,6 +563,9 @@ class OutcomeSupervisor:
                 public["auto_group_id"] = seed["group_id"]
             if seed.get("resume_rotation"):
                 public["resume_rotation"] = True
+            if seed.get("rotation_drain"):
+                public["resume_rotation_drain"] = True
+                public.update(seed["carry"])
         if public.get('session_duration_sec') and not public.get('session_expires_at'):
             public['session_expires_at'] = time.time()+public['session_duration_sec']
         public["market"] = market
@@ -561,6 +608,13 @@ class OutcomeSupervisor:
             if (latest is not None and latest.get("session_id") not in replaced
                     and latest.get("cleanup_confirmed") is not True):
                 raise RuntimeError("Arrêt non confirmé sur ce marché : vérifiez l'ancienne session dans Terminées avant de relancer")
+            if seed and seed.get("rotation_drain"):
+                group = self.rotation.groups.get(seed["group_id"])
+                previous_stop = Path(seed["previous_stop"])
+                marker = read_json(previous_stop.with_name("drain.json"))
+                if (previous_stop.exists() or group and group.get("cancelled")
+                        or marker.get("manual") or marker.get("session_finished")):
+                    raise RuntimeError("Automatic rotation recovery superseded")
             session_id = uuid.uuid4().hex
             if rotation_group or public.get("selection_mode") == "auto":
                 public["auto_group_id"] = rotation_group or public.get("auto_group_id") or session_id
@@ -580,13 +634,16 @@ class OutcomeSupervisor:
             # A resumed exit must be able to claim exactly the inventory and
             # client IDs the interrupted session already published.
             for key in ("exposure_started", "owned_oids", "cloids", "pending_cloids",
-                        "manual_taker_close_requested", "stop_reason", "attribution_started"):
+                        "manual_taker_close_requested", "stop_reason", "attribution_started",
+                        "residual_ask_grace", "rotation_taker_cooldowns"):
                 if seed and key in seed:
                     record[key] = seed[key]
             atomic_json(journal, record)
             config_file = runtime / "config.json"
             atomic_json(config_file, {"config": public, "safety_file": str(journal),
                         "funds_root": str(self.root / "funds"), "locks_root": str(self.root / "instances")})
+            if seed and seed.get("rotation_drain"):
+                atomic_json(runtime / "drain.json", seed["rotation_drain"])
             env = os.environ.copy()
             if context:
                 env.update(context.environment())
@@ -610,8 +667,11 @@ class OutcomeSupervisor:
             self.procs[session_id] = {**record, "proc": proc, "market": market, "pid": proc.pid,
                                       "safety_file": journal}
             result = {"session_id": session_id, "market": market, "pid": proc.pid, "phase": "connecting"}
-            self.rotation.register(result, public,
-                                   rotation_group or (seed or {}).get("group_id"))
+            if seed and seed.get("rotation_drain"):
+                self.rotation.register(result, public, seed["group_id"],
+                                       prior_leg=seed["prior_leg"], draining=True)
+            else:
+                self.rotation.register(result, public, rotation_group or (seed or {}).get("group_id"))
         return result
 
     def _entry(self, journal, record, info=None):
@@ -682,6 +742,9 @@ class OutcomeSupervisor:
         entry["duration"] = duration(entry["duration_sec"])
         entry["fills"] = int(entry["fills"])
         entry["position_usd"] = 0.0 if confirmed else finite(snap["position_usd"]) if entry["position_known"] else None
+        entry["exit_state"] = (
+            ("residual" if record.get("residual_dust") else "flat") if confirmed
+            else "draining" if entry["exit_requested"] else None)
         entry["cost_per_1m"] = -entry["net_pnl"] * 1e6 / entry["volume_usd"] if entry["volume_usd"] else None
         if phase == "failed" and not confirmed:
             entry["error"] = lifecycle.get("error") or "Interrupted Outcome session; stop not confirmed"
@@ -815,10 +878,11 @@ class OutcomeSupervisor:
         if path is None:
             return
         try:
-            if not path.exists():
+            existing = read_json(path) if path.exists() else {}
+            if not isinstance(existing, dict) or not existing.get("manual"):
                 atomic_json(path, {"requested_at": time.time(), "reason": reason,
                                    "session_finished": True, "manual": True})
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise RuntimeError("Outcome exit journal unavailable: " + safe_error(exc)) from exc
 
     def stop(self, session_id=None):
@@ -847,6 +911,9 @@ class OutcomeSupervisor:
             if not pending:
                 if any(self._orphan_alive(r) for r in matching):
                     raise RuntimeError("An Outcome worker is still active on this market; stop it first")
+                for record in matching:
+                    if record["session_id"] in chain_targets:
+                        self._request_maker_exit(record, reason)
                 return [session_id]
             for record in pending:
                 self._request_maker_exit(record, reason)
@@ -856,7 +923,8 @@ class OutcomeSupervisor:
         if session_id is None:
             attached = {info["session_id"] for info in targets}
             for _, record in self.records():
-                if record.get("session_id") not in attached and not record.get("cleanup_confirmed"):
+                if (record.get("session_id") not in attached and
+                        (not record.get("cleanup_confirmed") or record["session_id"] in chain_targets)):
                     self._request_maker_exit(record, reason)
         # Let a fast, already-flat exit confirm, but never kill a worker whose
         # passive sell is still waiting for a counterparty.
@@ -892,6 +960,9 @@ class OutcomeSupervisor:
                 row = child
         if not targets:
             if records and all(row.get('cleanup_confirmed') for row in records):
+                for record in records:
+                    if record['session_id'] in children:
+                        self._request_maker_exit(record, "Manual stop: maker exit")
                 return [session_id]
             raise RuntimeError('Session unavailable; stop cannot be attributed')
         requests = []
@@ -1045,14 +1116,17 @@ class OutcomeSupervisor:
         """Resume normal bid+ask trading on the same market with attribution."""
         return self._resume(session_id, exit_only=False)
 
-    def _resume(self, session_id, *, exit_only, manual_taker=False):
+    def _resume(self, session_id, *, exit_only, manual_taker=False, rotation_drain=None,
+                residual_group=None):
         matching = [(p, r) for p, r in self.records()
                     if r.get("session_id") == session_id
                     or (r.get("config") or {}).get("auto_group_id") == session_id]
         if not matching:
             raise KeyError("Session not found")
         target = next(((p, r) for p, r in matching
-                       if r.get("cleanup_confirmed") is not True), None)
+                       if (r.get("cleanup_confirmed") is not True
+                           or residual_group and r.get("session_id") == session_id
+                           and r.get("residual_dust"))), None)
         if target is None:
             raise ValueError("Session already stopped and verified")
         journal_path, record = target
@@ -1097,12 +1171,29 @@ class OutcomeSupervisor:
         seed['attribution_started'] = self._attribution_started(old, [row for _, row in self.records()])
         seed["group_id"] = config.get("auto_group_id") or session_id
         seed["resume_rotation"] = (not exit_only) and bool(config.get("auto_rotate", True))
+        if rotation_drain:
+            if (not exit_only or manual_taker or rotation_drain.get("manual")
+                    or rotation_drain.get("session_finished")
+                    or not str(rotation_drain.get("reason", "")).startswith("low executed")):
+                raise ValueError("Invalid automatic rotation recovery")
+            prior = self._entry(journal_path, old)
+            values.update(auto_rotate=True)
+            seed.update(resume_rotation=True, rotation_drain={**rotation_drain, "recover_auto": True},
+                        stop_reason=rotation_drain["reason"], prior_leg=prior, previous_stop=old["stop_file"],
+                        carry={"session_volume_carry": float(config.get("session_volume_carry") or 0)
+                               + float(prior.get("volume_usd") or 0),
+                               "rotation_pnl_carry": float(config.get("rotation_pnl_carry") or 0)
+                               + float(prior.get("net_pnl") or 0)})
+            for field in ("residual_ask_grace", "rotation_taker_cooldowns"):
+                if old.get(field):
+                    seed[field] = old[field]
         if manual_taker:
             if not exit_only:
                 raise ValueError('Manual taker recovery must be exit-only')
             seed['manual_taker_close_requested'] = True
             seed['stop_reason'] = 'Manual stop: cancel and market close'
-        result = self.start(WorldcupStartRequest(**values), seed=seed)
+        result = self.start(WorldcupStartRequest(**values), seed=seed, **(
+            {"rotation_group": residual_group} if residual_group else {}))
         # Keep an audit link without ever claiming the old session is verified.
         try:
             journal = read_json(journal_path) if Path(journal_path).exists() else {}

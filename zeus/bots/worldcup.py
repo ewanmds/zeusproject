@@ -232,7 +232,9 @@ def round_size(size: float, sz_decimals: int) -> float:
 # The venue rejects any order whose notional is below $10. Outcome tokens are
 # whole-token (sz_decimals=0), so a small residual can be impossible to sell.
 EXCHANGE_MIN_ORDER_USD = 10.0
-UNSELLABLE_TOKENS_WITHOUT_MARK = 10  # 10 * 0.99999 < $10
+OUTCOME_MAX_PRICE = 0.99999
+UNSELLABLE_TOKENS_WITHOUT_MARK = 10  # 10 * OUTCOME_MAX_PRICE < $10
+RESIDUAL_ASK_GRACE_SEC = 90.0
 
 
 def round_px_wire(px: float) -> float:
@@ -648,16 +650,23 @@ class HyperliquidSpreadBot:
 
     def _before_exchange_send(self, name, args, kwargs):
         self.safety.assert_allowed_action(name, args, kwargs)
+        if name == "order" and getattr(getattr(self.safety, "local", None), "rotation_close", False):
+            if not self._rotation_taker_intent():
+                raise SubmissionSkipped("Automatic rotation exit superseded")
         context = getattr(getattr(self, '_quote_cancel_local', None), 'context', None)
         if name != 'bulk_cancel' or context is None:
             return
-        st, buy, oid, target = context
+        st, buy, oid, target, reason = context
         if not any(int(req['oid']) == oid and req['coin'] == st.spec.symbol for req in args[0]):
             return
         side = 'bid' if buy else 'ask'
         with self.lock:
             if getattr(st, side+'_oid') != oid or st.reconcile_required:
                 raise SubmissionSkipped('Quote changed; reconcile before repricing')
+            if reason == "residual below maker minimum":
+                if not self._residual_book_fresh(st) or self.residual_dust(st) is None:
+                    raise SubmissionSkipped("Residual can be sold or its price is unknown")
+                return
             if self.risk_block_reason(st, closing_inventory=not buy):
                 return  # A new risk/stop condition must still pull the quote.
             request = self.bilateral_requests(st).get(buy)
@@ -707,10 +716,13 @@ class HyperliquidSpreadBot:
             if drain_file and not os.path.exists(drain_file):
                 atomic_json(drain_file, {"requested_at": time.time(), "reason": reason,
                                          "session_finished": True})
-            self.exit_reason = getattr(self, "exit_reason", "") or reason
+            risk = reason.lower().startswith(("inventory stop", "inventory close",
+                                               "session stop", "session take profit"))
+            self.exit_reason = reason if risk else getattr(self, "exit_reason", "") or reason
             self.exit_started = getattr(self, "exit_started", 0.0) or time.time()
             metadata = getattr(self.safety, "metadata", None)
-            if metadata is not None and not metadata.get("exit_requested"):
+            if metadata is not None and (not metadata.get("exit_requested")
+                    or risk and metadata.get("stop_reason") != self.exit_reason):
                 metadata.update(exit_requested=True, stop_reason=self.exit_reason)
                 publish = getattr(self.safety, "publish", None)
                 if publish is not None and not publish():
@@ -804,7 +816,12 @@ class HyperliquidSpreadBot:
         if not isinstance(intent, dict):
             return {}
         reason = str(intent.get("reason") or "").lower()
-        if intent.get("next_market") or "low executed" in reason:
+        if (reason.startswith("low executed") and not intent.get("manual")
+                and not intent.get("session_finished")
+                and not (self.cfg.stop_file and os.path.exists(self.cfg.stop_file))
+                and not str(getattr(self, "exit_reason", "")).lower().startswith(
+                    ("inventory stop", "inventory close", "session stop", "session take profit"))
+                and not self._session_target_reason()):
             return intent
         return {}
 
@@ -835,6 +852,8 @@ class HyperliquidSpreadBot:
             return False
         if not self._rotation_taker_intent():
             return False
+        if self._residual_ask_covers_position(st):
+            return False  # preserve the accepted remainder through the maker grace
         now = time.time() if now is None else now
         if st.position < 1.0:
             st.drain_started_at = 0.0
@@ -880,15 +899,19 @@ class HyperliquidSpreadBot:
             st.last_action = f"rotation maker: bid depth {depth:g} < {qty:g}"
             return False
         if st.bid_oid or st.ask_oid:
-            if now < st.rotation_taker_retry_at:
+            cooldowns = self.safety.metadata.get("rotation_taker_cooldowns") or {}
+            if now < max(st.rotation_taker_retry_at, cooldowns.get(st.spec.symbol, 0)):
                 st.last_action = "rotation maker: taker cooldown"
                 return False
+            st.rotation_taker_retry_at = now + max(15.0, 2.0 * self.cfg.rotation_taker_after_sec)
+            self.safety.metadata["rotation_taker_cooldowns"] = {
+                **cooldowns, st.spec.symbol: st.rotation_taker_retry_at}
+            if not self.safety.publish():
+                return True
             self.cancel_all("rotation taker", [st.spec.symbol])
             # A cancel can race a last fill. Confirm the balance before sizing
             # the IOC so the sell can never exceed the settled inventory.
             st.reconcile_required = True
-            st.rotation_taker_retry_at = now + max(
-                15.0, 2.0 * self.cfg.rotation_taker_after_sec)
             st.last_action = "rotation taker: pulling quotes before the IOC sell"
             return True
         if st.reconcile_required:
@@ -1071,7 +1094,6 @@ class HyperliquidSpreadBot:
         rows = account_snapshot(self.info, self.cfg.account_address, list(self.states),
                                 spot=self.cfg.worldcup,
                                 balances={s.spec.symbol: s.spec.balance_coin for s in self.states.values()})
-        rows = self._suppress_dust(rows)
         if unresolved:
             open_cloids = {str(order.get("cloid", "")).lower()
                            for _, _, orders in rows for order in orders if order.get("cloid")}
@@ -1091,7 +1113,7 @@ class HyperliquidSpreadBot:
         self.safety.pending_cloids.difference_update(resolved)
         if resolved and not self.safety.publish():
             raise RuntimeError("Session journal unavailable")
-        return rows
+        return self._suppress_dust(rows)
 
     def _reconcile_missing_cancels(self, requests):
         """Resolve a cancel/fill race without resending or resuming a halted session."""
@@ -1528,12 +1550,17 @@ class HyperliquidSpreadBot:
         if not force and now - self.last_rest_sweep_ts < min_gap:
             return
         self.last_rest_sweep_ts = now
+        draining = self.cfg.worldcup and self.rotation_requested()
         with self.lock:
             candidates = []
             for symbol, st in self.states.items():
                 age, limit = self._book_age(st)
                 rest_age = now - st.last_rest_book_ts if st.last_rest_book_ts > 0 else 999.0
                 should_refresh = force or not st.has_bbo or age >= limit
+                if draining and st.position > 0 and (
+                        st.position * st.ask < EXCHANGE_MIN_ORDER_USD
+                        or self._residual_ask_covers_position(st)):
+                    should_refresh = should_refresh or not self._residual_book_fresh(st)
                 if not should_refresh:
                     continue
                 priority = 0.0
@@ -2267,55 +2294,88 @@ class HyperliquidSpreadBot:
         )
 
     # ------------------------------------------------------------ order logic
-    def rotation_requested(self) -> bool:
+    def _session_target_reason(self):
         from zeus.session_targets import finish_reason
-        target = finish_reason({'session_expires_at': self.cfg.session_expires_at,
+        return finish_reason({'session_expires_at': self.cfg.session_expires_at,
                                 'target_volume_usd': self.cfg.target_volume_usd,
                                 'session_volume_carry': self.cfg.session_volume_carry}, self.stats.volume_usd, time.time())
-        return bool(target or getattr(self.cfg, "resume_exit", False) or getattr(self, "exit_reason", "")
+
+    def rotation_requested(self) -> bool:
+        return bool(self._session_target_reason() or getattr(self.cfg, "resume_exit", False) or getattr(self, "exit_reason", "")
                     or self.cfg.stop_file and os.path.exists(self.cfg.stop_file)
                     or self.cfg.rotation_file and os.path.exists(self.cfg.rotation_file))
 
     def residual_dust(self, st: MarketState) -> Optional[Dict[str, float]]:
-        """Provably unsellable residual, or None when flat/sellable/unknown."""
-        raw = max(0.0, float(st.position))
+        """Test a new maker sale, using the cap only for inherently tiny lots."""
+        raw = float(st.position)
         if raw <= 1e-9:
             return None
         qty = round_size(raw, st.spec.sz_decimals)
-        if qty <= 0:
-            qty = raw  # fractional remainder below one lot: unsellable
-        mark = st.bid if st.bid > 0 else st.mid
-        if mark > 0:
-            notional = qty * mark
-            if notional >= EXCHANGE_MIN_ORDER_USD:
-                return None
-        elif qty > UNSELLABLE_TOKENS_WITHOUT_MARK:
-            return None  # unknown price, possibly sellable: stay strict
-        else:
-            # Without a price, a whole lot can still be worth less than $10.
-            notional = qty * 0.99999
-        return {"qty": float(qty), "mark": round(float(mark), 8),
-                "notional": round(float(notional), 6),
-                "cost_usd": round(float(qty) * float(st.avg_entry_px or 0.0), 6)}
+        mark = OUTCOME_MAX_PRICE
+        if self._residual_book_fresh(st):
+            ask = self.maker_quote_px(st, False)
+            if st.bid < ask <= OUTCOME_MAX_PRICE:
+                mark = ask
+        if qty * mark >= EXCHANGE_MIN_ORDER_USD:
+            return None
+        return {"qty": raw, "mark": mark, "notional": qty * mark,
+                "cost_usd": raw * float(st.avg_entry_px or 0.0)}
+
+    def _residual_book_fresh(self, st: MarketState) -> bool:
+        stamp = st.book_received_at or st.last_book_ts
+        return bool(st.has_bbo and stamp and time.time() - stamp <= self.cfg.stale_sec)
+
+    @staticmethod
+    def _residual_ask_covers_position(st: MarketState) -> bool:
+        return bool(st.ask_oid and 0 < st.ask_quantity * st.quoted_ask < EXCHANGE_MIN_ORDER_USD
+                    and abs(st.ask_quantity - st.position) <= 1e-9)
+
+    def _residual_ask_deadline(self, st: MarketState) -> float:
+        metadata = self.safety.metadata
+        previous = metadata.get("residual_ask_grace") or {}
+        if previous.get("oid") == st.ask_oid and previous.get("market") == st.spec.symbol:
+            return float(previous["until"])
+        deadline = time.time() + RESIDUAL_ASK_GRACE_SEC
+        metadata["residual_ask_grace"] = {"oid": st.ask_oid, "market": st.spec.symbol, "until": deadline}
+        if not self.safety.publish():
+            raise RuntimeError("Residual ask grace journal unavailable")
+        return deadline
 
     def _suppress_dust(self, rows):
-        """Treat only provably unsellable residuals as flat, and journal them."""
+        """Publish independently observed, attributed residuals with no open orders."""
         clean, residual = [], {}
+        metadata = self.safety.metadata
         for symbol, position, orders in rows:
             st = self.states.get(symbol)
-            dust = self.residual_dust(st) if st is not None else None
-            if dust is not None and abs(float(position) - dust["qty"]) <= 1e-6:
-                residual[symbol] = {**dust, "at": time.time()}
-                clean.append((symbol, 0.0, orders))
-            else:
-                clean.append((symbol, position, orders))
-        if residual:
-            self.residual_dusts = residual
-            metadata = getattr(self.safety, "metadata", None)
-            if isinstance(metadata, dict):
+            with self.lock:
+                dust = self.residual_dust(st) if st is not None and not orders else None
+            if (dust is not None and abs(float(position) - dust["qty"]) <= 1e-9
+                    and self.safety.exposure_started
+                    and abs(self._attributed_inventory(symbol) - position) <= 1e-9):
+                with self.lock:
+                    dust = self.residual_dust(st)
+                if dust is not None and abs(float(position) - dust["qty"]) <= 1e-9:
+                    residual[symbol] = {**dust, "at": time.time()}
+                    position = 0.0
+            clean.append((symbol, position, orders))
+        self.residual_dusts = residual
+        previous = metadata.get("residual_dust", {})
+        if previous or residual:
+            if {s: d["qty"] for s, d in residual.items()} != {
+                    s: d.get("qty") for s, d in previous.items()}:
                 metadata["residual_dust"] = residual
-                self.safety.publish()
+                if not self.safety.publish():
+                    raise RuntimeError("Residual inventory journal unavailable")
         return clean
+
+    def _attributed_inventory(self, symbol):
+        from zeus.outcome_stop import attributable_inventory
+        metadata = self.safety.metadata
+        return attributable_inventory(self.info, self.cfg.account_address, symbol,
+            self.safety.owned, metadata.get("attribution_started") or metadata.get("started"))
+
+    def _standard_ask_size(self, price):
+        return max(math.ceil(EXCHANGE_MIN_ORDER_USD / price), math.floor(self.cfg.order_usd / price))
 
     def bilateral_requests(self, st: MarketState) -> Dict[bool, Dict[str, Any]]:
         """One funded bid and one inventory-backed ask. Existing holds count once."""
@@ -2329,9 +2389,9 @@ class HyperliquidSpreadBot:
         # An exit sells the whole attributable inventory at the best ask.
         # Normal quoting keeps the configured order-size bound.
         available = min(math.floor(st.available_position + held_ask), math.floor(st.position))
-        sell_qty = available if draining else min(
-            available,
-            max(1, math.ceil(10.0 / ask), math.floor(self.cfg.order_usd / ask)))
+        sell_qty = available if draining else min(available, self._standard_ask_size(ask))
+        if 0 < sell_qty < available and (available - sell_qty) * ask < EXCHANGE_MIN_ORDER_USD:
+            sell_qty = available
         # A new sell below the venue minimum is rejected. Keep an already
         # accepted partial ask (it can fill in a larger sweep), but never send
         # a fresh impossible order: that only creates a reject/recover loop.
@@ -2399,7 +2459,8 @@ class HyperliquidSpreadBot:
         quoted = getattr(st, 'quoted_'+side)
         quantity = getattr(st, side+'_quantity')
         try:
-            local.context = (st, buy, int(oid), target_px) if reason == 'requote' else None
+            local.context = ((st, buy, int(oid), target_px, reason)
+                             if reason in {"requote", "residual below maker minimum"} else None)
             if local.context:
                 self._before_exchange_send('bulk_cancel', ([{'coin': st.spec.symbol, 'oid': int(oid)}],), {})
             st.cancel_retry_until = time.time()+2
@@ -2424,6 +2485,8 @@ class HyperliquidSpreadBot:
                 else:
                     # Ambiguous cancel: keep the strict REST proof gate.
                     st.reconcile_required = True
+                if reason == "residual below maker minimum":
+                    st.reconcile_required = True
                 self._bump_account()
                 st.last_action = f"{side} cancel: {reason}"
         except SubmissionSkipped as exc:
@@ -2438,6 +2501,11 @@ class HyperliquidSpreadBot:
 
     def place_bilateral(self, st: MarketState) -> None:
         if not self.running or self.safety.stopped.is_set() or self.safety.phase == "recovering":
+            return
+        exit_requested = self.rotation_requested()
+        if exit_requested and st.bid_oid:
+            if self.cfg.live:
+                self.cancel_bilateral_side(st, True, "drain")
             return
         hard_block = self.risk_block_reason(st, closing_inventory=True)
         if hard_block:
@@ -2454,10 +2522,23 @@ class HyperliquidSpreadBot:
             st.last_action = "await account reconciliation"
             return
         plan = self.bilateral_requests(st)
-        # A low-fill rotation ask is frozen until the book moves materially:
-        # chasing a drifting ask loses queue and sells lower.
-        rotation_drain = "low executed" in str(getattr(self, "exit_reason", "")).lower()
-        exit_requested = self.rotation_requested()
+        rotation_drain = exit_requested and bool(self._rotation_taker_intent())
+        preserve_exit_queue = rotation_drain or str(getattr(self, "exit_reason", "")).lower().startswith("low executed")
+        if exit_requested and st.ask_oid:
+            if rotation_drain and self._residual_ask_covers_position(st) and st.quoted_ask > st.bid:
+                deadline = self._residual_ask_deadline(st)
+                if time.time() < deadline:
+                    st.last_action = "Reliquat : vente maker conservée"
+                    return
+                if plan.get(False):
+                    # The accepted ask is already cheaper than a replacement
+                    # that reaches the minimum, so it keeps the better price.
+                    st.last_action = "Vente maker en attente d’exécution"
+                    return
+            if not plan.get(False) and self.residual_dust(st) is not None:
+                if self.cfg.live and self._residual_book_fresh(st):
+                    self.cancel_bilateral_side(st, False, "residual below maker minimum")
+                return
         # Prioritize selling existing inventory; never sell shares not owned.
         for buy in (False, True):
             side = "bid" if buy else "ask"
@@ -2503,7 +2584,7 @@ class HyperliquidSpreadBot:
                 # bypass this hold, as do quotes which are no longer passive.
                 urgent_sell = not buy and bool(exit_requested
                     or self.risk_block_reason(st, closing_inventory=False))
-                preserve_queue = (not urgent_sell or (not buy and rotation_drain))
+                preserve_queue = (not urgent_sell or (not buy and preserve_exit_queue))
                 if (req and passive and preserve_queue
                         and time.time()-getattr(st, f"{side}_order_ts") < self.cfg.maker_opening_rest_sec):
                     continue
@@ -2531,7 +2612,7 @@ class HyperliquidSpreadBot:
                 return
             try:
                 with self.safety.lock, (self.funds.transaction() if getattr(self, "funds", None) else nullcontext()):
-                    if not self.account_ready() and not self.sync_account(force=True):
+                    if not self._ready_to_submit_spot(buy):
                         return
                     with self.lock:
                         # Rebuild from fresh balances and open orders, retaining
@@ -2550,6 +2631,17 @@ class HyperliquidSpreadBot:
                         # Reserve this side before releasing the state lock.
                         st.pending_until = time.time()+.35
                         st.pending_side = side
+                    if (not buy and not exit_requested
+                            and req["sz"] > self._standard_ask_size(req["limit_px"])):
+                        # The extra shares must be from this session even if
+                        # the account has received other tokens since launch.
+                        owned = math.floor(self._attributed_inventory(st.spec.symbol))
+                        with self.lock:
+                            if st.reconcile_required:
+                                return
+                            req["sz"] = min(req["sz"], float(owned))
+                        if req["sz"] * req["limit_px"] < EXCHANGE_MIN_ORDER_USD:
+                            return
                     # Signing and transport must not block L2 callbacks or the
                     # dashboard snapshot. safety.lock still serializes submits.
                     result = self._submit_order(name=req["coin"], is_buy=buy, sz=req["sz"],
@@ -2574,8 +2666,7 @@ class HyperliquidSpreadBot:
         with self.safety.lock:
             with self.lock:
                 blocked = any(
-                    s.reconcile_required or s.bid_oid
-                    or (s.ask_oid and self.residual_dust(s) is None)
+                    s.reconcile_required or s.bid_oid or s.ask_oid
                     or (s.position > 1e-9 and self.residual_dust(s) is None)
                     for s in self.states.values())
                 if blocked:
@@ -2584,15 +2675,18 @@ class HyperliquidSpreadBot:
             # sees a flat account, so rotation requires no taker liquidation.
             # A provably unsellable residual is suppressed and journaled.
             rows = self._cleanup_snapshot()
-            if any(position for _, position, _ in rows):
+            if any(position or orders for _, position, orders in rows):
                 return
             self.status = "rotation: flat or unsellable dust, stop verified"
+            intent = self._rotation_taker_intent()
+            if intent:
+                self.safety.metadata.update(exit_requested=True, stop_reason=intent["reason"])
             self.request_stop()
 
     def _prepare_spot_request(self, st, previous):
         """Fresh funds and inventory, under the execution gate, before a new order."""
         if (not self.running or self.safety.stopped.is_set()
-                or (not self.account_ready() and not self.sync_account(force=True))):
+                or not self._ready_to_submit_spot(previous["is_buy"])):
             st.last_action = "await account reconciliation"
             return None
         if st.reconcile_required or st.bid_oid or st.ask_oid:
@@ -2618,6 +2712,14 @@ class HyperliquidSpreadBot:
             st.pending_until = time.time() + max(2.0, self.cfg.account_sync_sec)
             return None
         return request
+
+    def _ready_to_submit_spot(self, buy):
+        # With the shared account lock held, see earlier workers' accepted
+        # orders in a REST balance instead of trusting a pre-trade WS frame.
+        if not (buy and getattr(self, "funds", None)) and self.account_ready():
+            return True
+        return (time.time() >= getattr(self, "account_retry_at", 0.0)
+                and self.sync_account(force=True))
 
     def can_send_action(self) -> bool:
         now = time.time()
@@ -3025,7 +3127,11 @@ class HyperliquidSpreadBot:
                         and not self.safety.exposure_started:
                     raise RuntimeError("Cannot resume unattributed Outcome inventory")
                 if self.cfg.resume_exit:
-                    self.request_maker_exit("Explicitly resumed maker exit")
+                    for symbol, position, _ in initial:
+                        if position and abs(self._attributed_inventory(symbol) - position) > 1e-9:
+                            raise RuntimeError("Cannot resume: Outcome inventory attribution does not match")
+                    self.request_maker_exit(
+                        self.safety.metadata.get("stop_reason") or "Explicitly resumed maker exit")
                 elif not self.cfg.resume_trading and self.rotation_requested():
                     self.request_maker_exit(
                         getattr(self, "exit_reason", "") or "Maker exit requested at start")
@@ -3075,7 +3181,7 @@ class HyperliquidSpreadBot:
             total_qty = sum(max(0.0, st.position) for st in self.states.values())
             unsellable_qty = sum((item or {}).get("qty", 0.0) for item in dust.values())
             dust_usd = sum((item or {}).get("notional", 0.0) for item in dust.values())
-            book_price_known = all(st.has_bbo for st in self.states.values())
+            book_price_known = all(self._book_fresh(st) for st in self.states.values())
 
             avg_mid = sum(mid_prices) / len(mid_prices) if mid_prices else 0.0
             avg_spread = sum(spreads) / len(spreads) if spreads else 0.0
@@ -3153,8 +3259,19 @@ class HyperliquidSpreadBot:
         if st is None:
             return "Starting", ""
         if self.rotation_requested():
-            reason = getattr(self, "exit_reason", "") or "Maker exit requested"
-            started = getattr(self, "exit_started", 0.0)
+            intent = self._rotation_taker_intent()
+            grace = getattr(self.safety, "metadata", {}).get("residual_ask_grace") or {}
+            remaining = float(grace.get("until", 0)) - time.time()
+            if st.reconcile_required:
+                return "Draining inventory", "Vérification du solde et des ordres"
+            if not self._book_fresh(st):
+                return "Draining inventory", "Attente d’un carnet à jour"
+            if intent and st.ask_oid and st.ask_oid == grace.get("oid") and remaining > 0:
+                return "Draining inventory", f"Reliquat : vente maker conservée ({math.ceil(remaining)} s)"
+            if st.ask_oid:
+                return "Draining inventory", "Vente maker en attente d’exécution"
+            reason = getattr(self, "exit_reason", "") or intent.get("reason") or "Maker exit requested"
+            started = getattr(self, "exit_started", 0.0) or intent.get("requested_at", 0.0)
             waited = time.time() - started if started else 0.0
             if waited > self.cfg.inventory_drain_timeout_sec:
                 reason += " (sortie en attente %.0f s, aucune contrepartie)" % waited

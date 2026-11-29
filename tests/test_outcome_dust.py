@@ -1,12 +1,16 @@
 """Dust, partial-bid and rotation-inventory regressions. No exchange I/O."""
 import threading
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from test_outcome_maker_exit import make_bot
 from zeus.bots.worldcup import EXCHANGE_MIN_ORDER_USD, MarketSpec, MarketState
 from zeus.outcome_rotation import OutcomeRotation
+from zeus.process_control import OutcomeFunds
+from zeus.safety import SafetyLatch, atomic_json
 
 
 class DustAndPartialBidTests(unittest.TestCase):
@@ -41,6 +45,36 @@ class DustAndPartialBidTests(unittest.TestCase):
         self.assertEqual(plan[False]['sz'], 40)
         self.assertEqual(plan[False]['limit_px'], st.ask)
 
+    def test_regular_ask_takes_the_full_available_lot_only_to_avoid_dust(self):
+        bot = make_bot(order_size_usd=30)
+        self.assertEqual(bot.bilateral_requests(self.state(70))[False]['sz'], 70)
+        self.assertEqual(bot.bilateral_requests(self.state(90))[False]['sz'], 59)
+        held = self.state(85)
+        held.available_position = 65
+        self.assertEqual(bot.bilateral_requests(held)[False]['sz'], 65)
+
+    def test_expanded_ask_cannot_sell_tokens_from_outside_the_session(self):
+        bot = self.draining_bot(None)
+        bot.cfg.order_usd = 30
+        bot.cfg.rotation_file = None
+        bot.exchange = Mock()
+        bot.can_send_action = Mock(return_value=True)
+        bot.account_ready = Mock(return_value=True)
+        bot._attributed_inventory = Mock(return_value=60)
+        bot._parse_order_response = Mock()
+        bot.place_bilateral(self.state(70))
+        self.assertEqual(bot.exchange.order.call_args.kwargs['sz'], 60)
+
+    def test_sellability_uses_fresh_executable_ask_not_bid_or_mark(self):
+        bot = make_bot()
+        st = self.state(20, .49, .50)
+        self.assertIsNone(bot.residual_dust(st))
+        st.update_bbo(.48, .49)
+        self.assertIsNotNone(bot.residual_dust(st))
+        st.last_book_ts -= 120
+        st.book_received_at -= 120
+        self.assertIsNone(bot.residual_dust(st))
+
     def test_residual_dust_is_bounded_by_notional_and_unknown_price(self):
         bot = make_bot()
         self.assertIsNotNone(bot.residual_dust(self.state(5)))
@@ -57,15 +91,88 @@ class DustAndPartialBidTests(unittest.TestCase):
     def test_cleanup_suppresses_and_journals_only_unsellable_dust(self):
         bot = make_bot()
         bot.residual_dusts = {}
-        bot.safety = SimpleNamespace(metadata={}, publish=Mock())
+        bot.safety = SimpleNamespace(metadata={}, publish=Mock(return_value=True), exposure_started=True)
         st = self.state(5)
         bot.states = {'#101': st}
+        bot._attributed_inventory = Mock(return_value=5.0)
+        self.assertEqual(bot._suppress_dust([('#101', 5.0, [{'oid': 8}])]),
+                         [('#101', 5.0, [{'oid': 8}])])
+        bot._attributed_inventory.assert_not_called()
         rows = bot._suppress_dust([('#101', 5.0, [])])
         self.assertEqual(rows, [('#101', 0.0, [])])
         self.assertEqual(bot.safety.metadata['residual_dust']['#101']['qty'], 5)
         st.position = 40
         rows = bot._suppress_dust([('#101', 40.0, [])])
         self.assertEqual(rows, [('#101', 40.0, [])])
+        self.assertEqual(bot.safety.metadata['residual_dust'], {})
+        st.position = 5
+        bot._attributed_inventory.return_value = 4
+        self.assertEqual(bot._suppress_dust([('#101', 5.0, [])]), [('#101', 5.0, [])])
+
+    def test_parallel_buyer_reads_balance_after_other_workers_commit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            spent = []
+            first, second = make_bot(), make_bot()
+            for i, bot in enumerate((first, second)):
+                bot.funds = OutcomeFunds(folder, '0xabc', str(i))
+                bot.running = True
+                bot.safety = SafetyLatch(strict_maker_spot=True)
+                bot.available_usdc = 25
+                bot.account_ready = Mock(return_value=True)  # Both WS frames still show 25.
+
+                def sync(force=False, *, worker=bot):
+                    worker.available_usdc = 25 - sum(spent)
+                    return force
+
+                bot.sync_account = Mock(side_effect=sync)
+
+            st = self.state(0)
+            with first.funds.transaction():
+                request = first._prepare_spot_request(st, {'is_buy': True})
+                spent.append(request['sz'] * request['limit_px'])
+            with second.funds.transaction():
+                self.assertIsNone(second._prepare_spot_request(st, {'is_buy': True}))
+            second.sync_account.assert_called_once_with(force=True)
+
+    def test_accepted_partial_ask_keeps_90_second_grace_across_resume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            drain = Path(folder) / 'drain.json'
+            atomic_json(drain, {'reason': 'low executed $/min'})
+            st = self.state(13, .74, .75)
+            st.ask_oid, st.ask_quantity, st.quoted_ask = 42, 13, .75
+            started = st.last_book_ts
+            bot = self.draining_bot(drain)
+            with patch('zeus.bots.worldcup.time.time', return_value=started):
+                bot.place_bilateral(st)
+            self.assertEqual(bot.safety.metadata['residual_ask_grace']['until'], started + 90)
+
+            child = self.draining_bot(drain)
+            child.safety.metadata.update(bot.safety.metadata)
+            with patch('zeus.bots.worldcup.time.time', return_value=started + 89):
+                st.update_bbo(.74, .75)
+                child.place_bilateral(st)
+            child.cancel_bilateral_side.assert_not_called()
+            with patch('zeus.bots.worldcup.time.time', return_value=started + 200):
+                child.place_bilateral(st)  # stale book cannot authorize a cancel
+            child.cancel_bilateral_side.assert_not_called()
+            with patch('zeus.bots.worldcup.time.time', return_value=started + 201):
+                st.update_bbo(.74, .77)
+                child.place_bilateral(st)
+            child.cancel_bilateral_side.assert_not_called()
+            with patch('zeus.bots.worldcup.time.time', return_value=started + 202):
+                st.update_bbo(.74, .75)
+                child.place_bilateral(st)
+            child.cancel_bilateral_side.assert_called_once_with(st, False, 'residual below maker minimum')
+
+    @staticmethod
+    def draining_bot(drain):
+        bot = make_bot()
+        bot.cfg.rotation_file = str(drain)
+        bot.running = True
+        bot.safety = SafetyLatch(strict_maker_spot=True)
+        bot.safety.phase = 'running'
+        bot.cancel_bilateral_side = Mock()
+        return bot
 
     def test_dust_cap_pauses_new_markets_but_keeps_exits(self):
         bot = make_bot(order_size_usd=70, max_position_usd=120)
@@ -112,6 +219,8 @@ class RotationInventoryDustTests(unittest.TestCase):
         self.assertEqual(OutcomeRotation.rotation_inventory_reason(base), '')
         sellable = dict(base, position_usd=20.0, position_qty=40, unsellable_qty=0)
         self.assertIn('différée', OutcomeRotation.rotation_inventory_reason(sellable))
+        self.assertIn('différée', OutcomeRotation.rotation_inventory_reason(
+            dict(sellable, position_usd=9.8)))
 
     def test_missing_mark_defers_instead_of_rotating_with_inventory(self):
         current = dict(position_known=True, position_usd=0.0,
@@ -142,6 +251,10 @@ class DustRotationCompletionTests(unittest.TestCase):
         bot.finish_rotation_if_flat()
         bot.request_stop.assert_called_once()
         self.assertIn('dust', bot.status)
+        bot.request_stop.reset_mock()
+        bot._cleanup_snapshot.return_value = [('#101', 0.0, [{'oid': 7}])]
+        bot.finish_rotation_if_flat()
+        bot.request_stop.assert_not_called()
 
 
 class FlatVerificationDustTests(unittest.TestCase):
@@ -159,6 +272,21 @@ class FlatVerificationDustTests(unittest.TestCase):
                 patch('zeus.server.account_snapshot', return_value=[('#101', 40.0, [])]), \
                 patch('hyperliquid.info.Info'):
             with self.assertRaises(RuntimeError):
+                BotManager._verify_session_flat(manager, record)
+
+    def test_recorded_dust_is_rechecked_at_the_current_maker_price(self):
+        from zeus.outcome_stop import OutcomeResidualSellable
+        from zeus.server import BotManager
+        manager = SimpleNamespace(account_context=SimpleNamespace(account='0xabc'))
+        record = {'account_kind': 'outcome', 'account': '0xabc', 'symbols': ['#101'],
+                  'residual_dust': {'#101': {'qty': 20, 'notional': 9.8}}}
+        with patch('zeus.server.account_snapshot', return_value=[('#101', 20, [])]), \
+                patch('hyperliquid.info.Info') as info:
+            book = info.return_value.post
+            book.return_value = {'levels': [[{'px': '.48'}], [{'px': '.49'}]]}
+            BotManager._verify_session_flat(manager, record)
+            book.return_value = {'levels': [[{'px': '.49'}], [{'px': '.50'}]]}
+            with self.assertRaises(OutcomeResidualSellable):
                 BotManager._verify_session_flat(manager, record)
 
 

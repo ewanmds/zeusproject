@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 import uvicorn
 from zeus import PROJECT_ROOT
 from zeus.dashboard import localize_state
-from zeus.safety import atomic_json, account_snapshot, safe_error, read_json
+from zeus.safety import atomic_json, account_snapshot, finite, safe_error, read_json
 from zeus.process_control import pid_alive
 
 
@@ -404,6 +404,8 @@ class BotManager:
 
     def _verify_session_flat(self, record):
         from hyperliquid.info import Info
+        from zeus.bots.worldcup import EXCHANGE_MIN_ORDER_USD, OUTCOME_MAX_PRICE, round_outcome_buy_px
+        from zeus.outcome_stop import OutcomeResidualSellable
         from zeus.safety import confirmed_client_order
         kind = record["account_kind"]
         account = self.account_context.account if self.account_context else os.getenv("WALLET_ADDRESS_OUTCOME" if kind == "outcome" else "WALLET_ADDRESS", "").strip()
@@ -430,12 +432,24 @@ class BotManager:
             # as flat; everything else still requires manual reconciliation.
             entry = recorded.get(symbol)
             try:
-                qty = float(entry["qty"])
-                notional = float(entry["notional"])
+                qty = finite(entry["qty"])
+                notional = finite(entry["notional"])
             except (KeyError, TypeError, ValueError):
                 raise RuntimeError("Residual orders/position; manual reconciliation required")
-            if abs(float(position) - qty) > 1e-6 or notional >= 10.0:
+            if (qty <= 0 or abs(float(position) - qty) > 1e-9
+                    or not 0 <= notional < EXCHANGE_MIN_ORDER_USD):
                 raise RuntimeError("Residual orders/position; manual reconciliation required")
+            lots = math.floor(qty)
+            if lots * OUTCOME_MAX_PRICE >= EXCHANGE_MIN_ORDER_USD:
+                try:
+                    bids, asks = info.post("/info", {"type": "l2Book", "coin": symbol})["levels"]
+                    bid, ask = finite(bids[0]["px"]), finite(asks[0]["px"])
+                    if not 0 < bid < ask <= OUTCOME_MAX_PRICE:
+                        raise ValueError("Invalid Outcome book")
+                except (IndexError, KeyError, TypeError, ValueError) as exc:
+                    raise RuntimeError("Outcome residual awaits a fresh maker price") from exc
+                if lots * round_outcome_buy_px(ask) >= EXCHANGE_MIN_ORDER_USD:
+                    raise OutcomeResidualSellable("Le reliquat peut de nouveau être vendu en maker")
         pending = record.get("pending_cloids", [])
         pending = pending if isinstance(pending, list) else []
         for cloid in pending:

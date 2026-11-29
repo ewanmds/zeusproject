@@ -50,6 +50,9 @@ def outcome_projection(entries, intents=(), *, now=None):
         # makes the whole active total unknown instead of looking like zero.
         complete = complete and not live_stale
         row.update(session_id=group_id, worker_session_id=current["session_id"], auto_group_id=group_id,
+                   auto_active=bool(intent) or any(m.get("running") and (
+                       m.get("config", {}).get("selection_mode") == "auto"
+                       or m.get("config", {}).get("resume_rotation")) for m in active),
                    running=logical_running, worker_running=current.get("running", False),
                    started=started, duration_sec=max(0, now-started) if logical_running else current.get("duration_sec", 0),
                    stale=live_stale, accounting_complete=complete,

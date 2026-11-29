@@ -27,7 +27,7 @@ class OutcomeRotation:
         self.catalog_retry_at = 0.0
         self.last_error = (0.0, "")
 
-    def register(self, session, config, group_id=None):
+    def register(self, session, config, group_id=None, *, prior_leg=None, draining=False):
         if not config.get("auto_rotate", True):
             return
         if config.get("selection_mode") != "auto" and not config.get("resume_rotation"):
@@ -40,11 +40,20 @@ class OutcomeRotation:
             if group is None:
                 group = self.groups[group_id] = {"id": group_id, "config": dict(config),
                     "members": set(), "cancelled": False, "rotations": 0, "cooldown": {},
-                    "pnl_carry": 0.0, "volume_carry": 0.0, "accounted": set()}
+                    "pnl_carry": float(config.get("rotation_pnl_carry") or 0),
+                    "volume_carry": float(config.get("session_volume_carry") or 0),
+                    "accounted": set()}
+                group["config"]["selection_mode"] = "auto"
+                if prior_leg:
+                    group["accounted"].add(prior_leg["session_id"])
+            elif prior_leg:
+                self._account_leg(group, prior_leg["session_id"], prior_leg)
+            if prior_leg:
+                group["members"].add(prior_leg["session_id"])
             now = time.time()
             selection = config.get("auto_selection") or {}
             group.update(current=session["session_id"], market=session.get("market"),
-                         started=now, state="observing",
+                         started=now, state="draining" if draining else "observing",
                          samples=deque([(now, 0.0)], maxlen=2000), reason="", retry_at=0.0,
                          current_selection=selection, fills_seen=0,
                          last_leg_fill_at=now, promote_check=False,
@@ -111,8 +120,6 @@ class OutcomeRotation:
             if abs(position) < 1e-9:
                 return "Rotation: vérification du prix"
         if abs(position) > 1e-9:
-            if known_qty and qty > 1e-9 and abs(position) < 10.0:
-                return ''  # venue minimum: this residual cannot be sold
             return "Rotation différée: vente de l'inventaire en cours"
         return ''
 
@@ -240,24 +247,28 @@ class OutcomeRotation:
         reason = str(current.get("stop_reason") or "")
         config = current.get("config") or {}
         manual = False
-        if info and info.get("stop_file"):
-            path = Path(info["stop_file"]).with_name("drain.json")
+        stop_file = (info or {}).get("stop_file") or current.get("stop_file")
+        session_finished = False
+        if stop_file:
+            path = Path(stop_file).with_name("drain.json")
             try:
                 marker = read_json(path) if path.exists() else {}
             except (OSError, ValueError):
                 marker = {}
             if isinstance(marker, dict):
                 manual = bool(marker.get("manual"))
-                reason = reason or str(marker.get("reason") or "")
+                session_finished = bool(marker.get("session_finished"))
+                if manual or session_finished or not reason:
+                    reason = str(marker.get("reason") or reason)
         lowered = reason.lower()
         manual = (manual or lowered.startswith(("manual stop", "stop all"))
                   or bool(current.get("manual_taker_close_requested")))
         risk = lowered.startswith(("session stop loss", "session take profit",
                                    "inventory stop", "inventory close"))
-        finished = lowered.startswith(("session duration", "session volume"))
+        finished = session_finished or lowered.startswith(("session duration", "session volume"))
         # A supervisor-recovered exit-only leg must stay terminal even when
         # its new journal has not republished the old stop reason yet.
-        recovered_exit = bool(config.get("resume_exit")) and not config.get("resume_trading")
+        recovered_exit = bool(config.get("resume_exit")) and not config.get("resume_rotation_drain")
         return manual, risk or finished or recovered_exit, reason
 
     def tick(self, now=None):
@@ -309,7 +320,7 @@ class OutcomeRotation:
             reason = finish_reason(
                 {**config, "session_volume_carry": group.get("volume_carry", 0)},
                 current.get("volume_usd"), now)
-        if reason or state == "finishing":
+        if manual or terminal or reason or state == "finishing":
             with self.lock:
                 group = self.groups.get(group_id)
                 if group is None or group["cancelled"] or current_id != group["current"]:
@@ -317,12 +328,12 @@ class OutcomeRotation:
                 if not current["running"] and current.get("cleanup_confirmed"):
                     group.update(cancelled=True, state="stopped", reason="")
                     return
-                group.update(state="finishing", reason=reason or group["reason"])
+                group.update(state="finishing", reason=drain_reason or reason or group["reason"])
                 if info and info.get("stop_file"):
                     path = Path(info["stop_file"]).with_name("drain.json")
-                    if not path.exists():
+                    if not path.exists() or reason and not (manual or terminal):
                         atomic_json(path, {"requested_at": now,
-                                           "reason": group["reason"],
+                                           "reason": reason or group["reason"],
                                            "session_finished": True})
             return
 
@@ -334,12 +345,10 @@ class OutcomeRotation:
             if state == "blocked":
                 # Old stop confirmation can arrive long after the drain.
                 if current["running"]:
-                    # The supervisor recovered the interrupted worker. Keep
-                    # observing it instead of draining a healthy session.
                     volume = float(current.get("volume_usd") or 0)
-                    group.update(state="observing", retry_at=0.0, reason="",
+                    state = "draining" if current.get("exit_requested") else "observing"
+                    group.update(state=state, retry_at=0.0, reason="",
                                  started=now, samples=deque([(now, volume)], maxlen=2000))
-                    state = "observing"
                 elif current.get("cleanup_confirmed"):
                     group.update(state="draining", retry_at=0.0,
                                  reason="Rotation: flat, reselecting")
@@ -371,10 +380,6 @@ class OutcomeRotation:
             elif not current["running"]:
                 # Unexpected worker death: keep the logical group alive. A
                 # manual/risk exit is terminal; a crash is retried or recovered.
-                if manual or terminal:
-                    group.update(state="finishing",
-                                 reason=drain_reason or "Arrêt en cours; sortie maker")
-                    return
                 if current.get("cleanup_confirmed"):
                     self._account_leg(group, current_id, current)
                     market = current.get("market")
@@ -580,7 +585,7 @@ class OutcomeRotation:
                     return
                 atomic_json(Path(info["stop_file"]).with_name("drain.json"), {
                     "requested_at": now, "reason": "low executed $/min",
-                    "next_market": top["market"]})
+                    "next_market": top["market"], "recover_auto": True})
                 group.update(state="draining",
                              reason=inventory_reason or group["reason"])
                 previous = group.setdefault('market_results', {}).get(current['market'], {})
@@ -606,7 +611,8 @@ class OutcomeRotation:
             values = {k: v for k, v in config.items() if k in WorldcupStartRequest.model_fields}
             if values.get("maker_spread_pct") is None:
                 values.pop("maker_spread_pct", None)
-            values.update(market=top["market"], two_sided=True)
+            values.update(market=top["market"], two_sided=True,
+                          resume_exit=False, resume_trading=False)
             # Validate before advertising a launch state so a bad field can
             # never leave the group stuck in "launching".
             request = WorldcupStartRequest(**values)
@@ -619,6 +625,8 @@ class OutcomeRotation:
         # Metadata resolution can block. Stop remains immediate; the
         # supervisor rechecks cancellation under the final admission lock.
         try:
+            if current.get("residual_dust") and not self.owner.recheck_rotation_residual(current, group_id):
+                return
             self.owner.start(request, rotation_group=group_id)
             with self.lock:
                 group = self.groups.get(group_id)

@@ -98,6 +98,7 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
         self.bot.cancel_all.assert_called_once()
         st.ask_oid = 8  # the maker re-placed the exit ask
+        st.rotation_taker_retry_at = 0  # a recovered worker relies on durable state
         self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
         self.bot.cancel_all.assert_called_once()
         self.assertIn("cooldown", st.last_action)

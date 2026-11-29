@@ -338,6 +338,52 @@ class SupervisorStopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sup.resume_exit('s1')
 
+    def test_rotation_recovery_publishes_exit_intent_and_carry_before_spawn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            parent_runtime = root / 'parent'
+            parent_runtime.mkdir()
+            drain = {'reason': 'low executed $/min', 'requested_at': time.time()-30}
+            (parent_runtime / 'drain.json').write_text(json.dumps(drain))
+            journal = root / 'parent.json'
+            grace = {'oid': 7, 'market': '#101', 'until': time.time()+60}
+            config = {'market': '#101', 'outcome_side': 'no', 'auto_group_id': 'group',
+                      'order_size_usd': 30, 'max_position_usd': 120, 'selection_mode': 'auto',
+                      'session_volume_carry': 500, 'rotation_pnl_carry': -0.5}
+            record = {'session_id': 's1', 'symbols': ['#101'], 'account_kind': 'outcome',
+                      'account': '0xabc', 'exposure_started': True, 'owned_oids': [7],
+                      'started': time.time()-60, 'config': config, 'residual_ask_grace': grace,
+                      'stop_file': str(parent_runtime / 'stop')}
+            journal.write_text(json.dumps(record))
+            sup = OutcomeSupervisor.__new__(OutcomeSupervisor)
+            sup.root, sup.procs = root, {}
+            sup.manager = SimpleNamespace(lock=threading.RLock(), account_context=None,
+                                          _reserve_session=Mock(return_value=root / 'child.json'))
+            sup.rotation = SimpleNamespace(lock=threading.RLock(), groups={},
+                                           assert_admission=Mock(), register=Mock())
+            sup.records = lambda: [(journal, record)]
+            sup._entry = Mock(return_value={'session_id': 's1', 'volume_usd': 40, 'net_pnl': -0.1})
+
+            def spawn(cmd, **kwargs):
+                path = Path(cmd[-1])
+                child_config = json.loads(path.read_text())['config']
+                self.assertTrue(child_config['resume_exit'])
+                self.assertFalse(child_config['resume_trading'])
+                self.assertEqual(child_config['auto_group_id'], 'group')
+                self.assertEqual(child_config['session_volume_carry'], 540)
+                child_drain = json.loads(path.with_name('drain.json').read_text())
+                self.assertEqual(child_drain['requested_at'], drain['requested_at'])
+                child_record = json.loads((root / 'child.json').read_text())
+                self.assertEqual(child_record['residual_ask_grace'], grace)
+                return SimpleNamespace(pid=1234, poll=lambda: None)
+
+            with patch.dict('os.environ', {'WALLET_ADDRESS_OUTCOME': '0xabc',
+                                          'PRIVATE_KEY_OUTCOME': 'offline-stub'}), \
+                    patch('zeus.outcomes.resolve_market', return_value={'key': '#101', 'name': 'Sport'}), \
+                    patch('zeus.outcome_supervisor.subprocess.Popen', side_effect=spawn):
+                sup._resume('s1', exit_only=True, rotation_drain=drain)
+            self.assertTrue(sup.rotation.register.call_args.kwargs['draining'])
+
     def test_resume_trading_starts_bid_ask_worker_without_old_targets(self):
         with tempfile.TemporaryDirectory() as folder:
             journal = Path(folder) / 'journal.json'
@@ -477,12 +523,13 @@ class SupervisorAutoRecoveryTests(unittest.TestCase):
             sup._auto_recover()
             sup._resume.assert_called_once_with('s1', exit_only=True)
 
-    def test_rotation_drain_keeps_the_logical_session_trading(self):
+    def test_rotation_drain_recovers_exit_only_with_the_same_intent(self):
         with tempfile.TemporaryDirectory() as folder:
+            drain = {'reason': 'low executed $/min', 'requested_at': time.time()-20}
             sup = self.supervisor(folder, {'session_id': 's1', 'exposure_started': True},
-                                  drain={'reason': 'low executed $/min'})
+                                  drain=drain)
             sup._auto_recover()
-            sup._resume.assert_called_once_with('s1', exit_only=False)
+            sup._resume.assert_called_once_with('s1', exit_only=True, rotation_drain=drain)
 
     def test_live_worker_with_a_stale_loop_is_restarted(self):
         with tempfile.TemporaryDirectory() as folder:

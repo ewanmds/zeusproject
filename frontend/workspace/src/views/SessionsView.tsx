@@ -55,6 +55,7 @@ export function SessionsView({
   // Aggregate known values even while one session is still starting. A single
   // incomplete row must not blank the whole account summary.
   const activeRows = w.snapshot?.sessions.filter((s) => s.running) || [];
+  const activeAutoCount = w.snapshot?.sessions.filter((s) => s.auto_active).length ?? 0;
   const known = (field: "volume_usd" | "net_pnl" | "fees" | "fills") => {
     const values = activeRows
       .map((s) => s[field])
@@ -192,6 +193,16 @@ export function SessionsView({
       ) : null}
     </div>
   );
+  const budget = (s: Session) => (
+    <>
+      {usd(s.config.order_size_usd ?? s.config.order_usd)} / ordre
+      {s.kind === "outcome" && s.config.max_position_usd != null &&
+        " · plafond " + usd(s.config.max_position_usd)}
+    </>
+  );
+  const exitLabel = (s: Session) =>
+    s.exit_state === "residual" ? "Reliquat confirmé" :
+    s.exit_state === "flat" ? "À plat" : "";
   return (
     <>
       <div className="page-heading">
@@ -266,6 +277,8 @@ export function SessionsView({
             <ViewSwitch checked={compact} onChange={toggleCompact} />
             <span>
               {filtered.length} session{filtered.length > 1 ? "s" : ""}
+              {activeAutoCount > 0 &&
+                ` · ${activeAutoCount} groupe${activeAutoCount === 1 ? "" : "s"} Auto actif${activeAutoCount === 1 ? "" : "s"}`}
             </span>
           </div>
           {filtered.length ? (
@@ -279,7 +292,12 @@ export function SessionsView({
                     {
                       id: "name",
                       label: "Marché",
-                      render: (s) => <strong>{s.name}</strong>,
+                      render: (s) => (
+                        <>
+                          <strong>{s.name}</strong>
+                          {s.kind === "outcome" && <div>{budget(s)}</div>}
+                        </>
+                      ),
                       sort: (s) => s.name,
                     },
                     {
@@ -297,9 +315,13 @@ export function SessionsView({
                       id: "state",
                       label: "État",
                       render: (s) => (
-                        <StatusBadge tone={sessionStatus(s, stale).tone}>
-                          {sessionStatus(s, stale).label}
-                        </StatusBadge>
+                        <>
+                          <StatusBadge tone={sessionStatus(s, stale).tone}>
+                            {sessionStatus(s, stale).label}
+                          </StatusBadge>
+                          {(exitLabel(s) || s.reason) &&
+                            <div>{[exitLabel(s), s.reason].filter(Boolean).join(" · ")}</div>}
+                        </>
                       ),
                     },
                     {
@@ -438,17 +460,16 @@ export function SessionsView({
                       />
                       <div className="session-footer">
                         <span>
-                          {usd(s.config.order_size_usd ?? s.config.order_usd)} /
-                          ordre
+                          {budget(s)}
                           {s.rotations > 0 &&
                             " · " + s.rotations + " rotations"}
                         </span>
                         {actions(s)}
                       </div>
-                      {s.reason && (
+                      {(s.reason || exitLabel(s)) && (
                         <p className="session-reason">
                           <Icon name="info" size={14} />
-                          {s.reason}
+                          {[exitLabel(s), s.reason].filter(Boolean).join(" · ")}
                         </p>
                       )}
                       {error?.id === s.id && (
