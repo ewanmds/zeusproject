@@ -41,6 +41,8 @@ class RotationTakerExitTests(unittest.TestCase):
         st = MarketState(MarketSpec("#101", 0, balance_coin="+101"),
                          position=position, available_position=position)
         st.update_bbo(bid, ask)
+        st.book_bids = [(bid, position + 100.0)]
+        st.book_depth_ts = time.time()
         st.drain_started_at = time.time() - drain_age
         return st
 
@@ -80,6 +82,25 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
         self.bot.cancel_all.assert_called_once_with("rotation taker", ["#101"])
         self.exchange.order.assert_not_called()
+
+    def test_thin_bid_depth_keeps_the_exit_ask(self):
+        st = self.state()
+        st.book_bids = [(.5, 5.0)]
+        st.book_depth_ts = time.time()
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
+        self.assertIn("depth", st.last_action)
+
+    def test_taker_cancel_has_a_retry_cooldown(self):
+        st = self.state()
+        st.ask_oid = 7
+        self.bot.cancel_all = Mock()
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        self.bot.cancel_all.assert_called_once()
+        st.ask_oid = 8  # the maker re-placed the exit ask
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.bot.cancel_all.assert_called_once()
+        self.assertIn("cooldown", st.last_action)
 
     def test_session_target_exit_stays_maker_only(self):
         self.drain.write_text(json.dumps({

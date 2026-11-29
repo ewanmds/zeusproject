@@ -301,7 +301,7 @@ class BotConfig:
     maker_requote_delay_sec: float = .05  # Confirmed normal cancels still require fresh account reconciliation.
     maker_reprice_confirm_sec: float = .25  # Ignore brief passive-price flicker; risk pulls bypass.
     maker_reprice_min_bps: float = 1.0  # Keep a quote until its target improves this much.
-    maker_drain_reprice_min_bps: float = 3.0  # Wider freeze for an exit ask.
+    maker_drain_reprice_min_bps: float = 1.0  # Exit asks use the same one-bps anti-chase band.
     maker_spread_pct: Optional[float] = None  # Total quote spread in percent; None keeps CLI offset pricing.
     auto_max_spread_bps: Optional[float] = None
     two_sided: bool = False
@@ -378,6 +378,7 @@ class MarketState:
     entry_basis_source: str = "unknown"
     last_inventory_exit: Dict[str, Any] = field(default_factory=dict)
     drain_started_at: float = 0.0
+    rotation_taker_retry_at: float = 0.0
     inventory_stop_until: float = 0.0
     margin_used: float = 0.0
     last_action: str = "waiting"
@@ -860,11 +861,34 @@ class HyperliquidSpreadBot:
                 f"rotation maker: spread {st.spread_bps:.1f}bps > "
                 f"{self.cfg.rotation_taker_max_spread_bps:.1f}bps")
             return False
+        qty = float(math.floor(st.position))
+        if qty < 1 or qty * st.bid < EXCHANGE_MIN_ORDER_USD:
+            st.last_action = "rotation taker: residual below the venue minimum"
+            return False
+        # The IOC must be able to fill the whole lot at the bid. A thin touch
+        # would only fill a part, then the cancelled ask would be re-posted and
+        # the same cycle would repeat at the same price.
+        if (not st.book_bids
+                or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
+            st.last_action = "rotation maker: bid depth unknown"
+            return False
+        depth = sum(float(sz) for px, sz in st.book_bids
+                    if float(px) >= st.bid - 1e-12)
+        if st.bid_oid:
+            depth = max(0.0, depth - float(st.bid_quantity))
+        if depth + 1e-9 < qty:
+            st.last_action = f"rotation maker: bid depth {depth:g} < {qty:g}"
+            return False
         if st.bid_oid or st.ask_oid:
+            if now < st.rotation_taker_retry_at:
+                st.last_action = "rotation maker: taker cooldown"
+                return False
             self.cancel_all("rotation taker", [st.spec.symbol])
             # A cancel can race a last fill. Confirm the balance before sizing
             # the IOC so the sell can never exceed the settled inventory.
             st.reconcile_required = True
+            st.rotation_taker_retry_at = now + max(
+                15.0, 2.0 * self.cfg.rotation_taker_after_sec)
             st.last_action = "rotation taker: pulling quotes before the IOC sell"
             return True
         if st.reconcile_required:
@@ -876,10 +900,6 @@ class HyperliquidSpreadBot:
                 self.sync_account(force=True)
             return True
         if now < st.pending_until:
-            return False
-        qty = float(math.floor(st.position))
-        if qty < 1:
-            st.last_action = "rotation taker: residual below the venue minimum"
             return False
         slip = max(0.0, self.cfg.rotation_taker_slippage_bps) / 10_000.0
         px = round_outcome_sell_px(st.bid * (1.0 - slip))

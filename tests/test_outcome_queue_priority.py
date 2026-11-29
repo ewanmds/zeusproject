@@ -235,7 +235,7 @@ class QueuePriorityTests(unittest.TestCase):
         raw.bulk_cancel.assert_called_once()
         self.assertEqual(st.last_cancel['reason'], 'drain')
 
-    def test_low_fill_rotation_freezes_the_ask_inside_three_bps(self):
+    def test_low_fill_rotation_freezes_the_ask_inside_the_configured_band(self):
         bot, st, raw, now = self.fixture()
         bot.exit_reason = 'low executed $/min'
         st.ask_order_ts = now - 48
@@ -250,7 +250,7 @@ class QueuePriorityTests(unittest.TestCase):
     def test_drain_reprice_tolerance_is_bounded(self):
         bot, st, raw, now = self.fixture()
         request = {'limit_px': .69875}
-        self.assertTrue(bot._resting_at_target(st, False, request, 3.0))
+        self.assertTrue(bot._resting_at_target(st, False, request, 1.0))
         self.assertFalse(bot._resting_at_target(st, False, request, 0.1))
 
     def update(self, st, *, oid=123, size='100', timestamp=None):
