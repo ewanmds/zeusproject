@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from test_outcome_maker_exit import make_bot
 from zeus.bots.outcome_worker import build_config
-from zeus.bots.worldcup import MarketSpec, MarketState, round_outcome_sell_px
+from zeus.bots.worldcup import MarketSpec, MarketState
 from zeus.safety import SafetyLatch, SubmissionSkipped
 
 
@@ -37,7 +37,7 @@ class RotationTakerExitTests(unittest.TestCase):
             "requested_at": time.time(), "reason": "low executed $/min",
             "next_market": "#202"}), encoding="utf-8")
 
-    def state(self, position=40, bid=.5, ask=.5001, drain_age=20.0):
+    def state(self, position=40, bid=.5, ask=.50001, drain_age=20.0):
         st = MarketState(MarketSpec("#101", 0, balance_coin="+101"),
                          position=position, available_position=position)
         st.update_bbo(bid, ask)
@@ -55,6 +55,12 @@ class RotationTakerExitTests(unittest.TestCase):
         self.exchange.order.assert_not_called()
         self.assertIn("spread", st.last_action)
 
+    def test_two_ticks_are_already_wider_than_the_displayed_limit(self):
+        st = self.state(bid=.50, ask=.50002, drain_age=20.0)
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
+        self.assertIn("spread", st.last_action)
+
     def test_tight_spread_after_the_delay_sells_the_whole_inventory_at_the_bid(self):
         st = self.state()
         self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
@@ -62,7 +68,7 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertFalse(order["is_buy"])
         self.assertEqual(order["sz"], 40.0)
         self.assertEqual(order["order_type"], {"limit": {"tif": "Ioc"}})
-        self.assertEqual(order["limit_px"], round_outcome_sell_px(.5 * (1 - 5 / 10_000)))
+        self.assertEqual(order["limit_px"], .5)
         self.assertTrue(self.bot.safety.rotation_taker_close_requested)
         self.assertEqual(st.position, 0)
         self.bot.sync_account.assert_called_once_with(force=True)
@@ -143,8 +149,8 @@ class RotationTakerConfigTests(unittest.TestCase):
         cfg = build_config({"market": "#101", "order_size_usd": 15,
                             "max_position_usd": 200}, None)
         self.assertEqual(cfg.rotation_taker_after_sec, 12.0)
-        self.assertEqual(cfg.rotation_taker_max_spread_bps, 10.0)
-        self.assertEqual(cfg.rotation_taker_slippage_bps, 5.0)
+        self.assertEqual(cfg.rotation_taker_max_spread_bps, 0.3)
+        self.assertEqual(cfg.rotation_taker_slippage_bps, 0.0)
         cfg = build_config({"market": "#101", "order_size_usd": 15,
                             "max_position_usd": 200,
                             "rotation_taker_after_sec": 1,

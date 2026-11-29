@@ -319,10 +319,11 @@ class BotConfig:
     inventory_drain_timeout_sec: float = 90.0
     inventory_exit_slippage_bps: float = 50.0
     # A low-fill Auto rotation may cross the spread once the passive drain
-    # has had a fair chance and the book is tight. Other exits stay maker-only.
+    # has had a fair chance and the book is tight. The default is one displayed
+    # tick (0.003% at typical outcome prices); wider books stay maker-only.
     rotation_taker_after_sec: float = 12.0
-    rotation_taker_max_spread_bps: float = 10.0
-    rotation_taker_slippage_bps: float = 5.0
+    rotation_taker_max_spread_bps: float = 0.3
+    rotation_taker_slippage_bps: float = 0.0
     account_reconcile_sec: float = 20.0
     max_dust_positions: int = 6
     max_dust_usd: float = 50.0
@@ -816,9 +817,9 @@ class HyperliquidSpreadBot:
 
         The passive ask keeps priority first. Once the leg has been draining
         for ``rotation_taker_after_sec`` and the spread is at most
-        ``rotation_taker_max_spread_bps``, sell the inventory at the bid with a
-        few bps of slippage. The limit price never goes below that bound, so a
-        thin book can only fill what is actually available.
+        ``rotation_taker_max_spread_bps`` (one displayed tick by default), sell
+        the inventory at the bid. The limit price never goes below that bound,
+        so a thin book can only fill what is actually available.
         """
         if (not self.cfg.worldcup or not self.cfg.live or not self.running
                 or self.safety.stopped.is_set() or self.safety.phase != "running"):
