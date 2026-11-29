@@ -249,9 +249,9 @@ class QueuePriorityTests(unittest.TestCase):
 
     def test_drain_reprice_tolerance_is_bounded(self):
         bot, st, raw, now = self.fixture()
-        request = {'limit_px': .69875}
-        self.assertTrue(bot._resting_at_target(st, False, request, 1.0))
-        self.assertFalse(bot._resting_at_target(st, False, request, 0.1))
+        request = {'limit_px': .69868}  # 1.57 bps below the resting ask
+        self.assertTrue(bot._resting_at_target(st, False, request, 2.0))
+        self.assertFalse(bot._resting_at_target(st, False, request, 1.0))
 
     def update(self, st, *, oid=123, size='100', timestamp=None):
         return {'data': [{'status': 'open', 'order': {'coin': '#101', 'side': 'B',
