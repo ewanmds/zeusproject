@@ -75,6 +75,7 @@ class QueuePriorityTests(unittest.TestCase):
         clock = count(time.time(), .0001)
         with patch('zeus.bots.worldcup.time.time', side_effect=clock.__next__):
             bot, st, raw, now = self.fixture()
+        bot.cfg.maker_reprice_min_bps = 0.0  # exercise confirmation, not the freeze
         with patch('zeus.bots.worldcup.time.time', return_value=now):
             st.update_bbo(.69868, .69878)
             bot.place_bilateral(st)
@@ -97,6 +98,7 @@ class QueuePriorityTests(unittest.TestCase):
 
     def test_old_plan_cannot_cancel_when_latest_book_already_matches_quote(self):
         bot, st, raw, now = self.fixture()
+        bot.cfg.maker_reprice_min_bps = 0.0  # exercise the late recheck, not the freeze
         st.update_bbo(.69868, .69878)
         st.pending_reprices['ask'] = (123, .69878, now-1)
         real_plan = bot.bilateral_requests
@@ -136,7 +138,7 @@ class QueuePriorityTests(unittest.TestCase):
     def test_manual_exit_and_inventory_limit_do_not_wait_for_price_confirmation(self):
         bot, st, raw, now = self.fixture()
         st.ask_order_ts = now-.01
-        st.update_bbo(.69868, .69878)
+        st.update_bbo(.69840, .69850)  # >3 bps exit-ask move
         bot.exit_reason = 'Manual stop: maker exit'
         bot.place_bilateral(st)
         raw.bulk_cancel.assert_called_once()
@@ -183,6 +185,22 @@ class QueuePriorityTests(unittest.TestCase):
         self.assertEqual(st.bid_oid, 123)
         self.assertEqual(st.quoted_bid, .69879)
         self.assertIn('keep bid', st.last_action)
+
+    def test_one_tick_normal_quote_move_is_ignored_inside_one_bps(self):
+        for buy in (True, False):
+            with self.subTest(buy=buy):
+                bot, st, raw, now = self.fixture(buy=buy)
+                with patch('zeus.bots.worldcup.time.time', return_value=now):
+                    if buy:
+                        st.update_bbo(.69880, .69890)
+                    else:
+                        st.update_bbo(.69868, .69878)
+                    bot.place_bilateral(st)
+                with patch('zeus.bots.worldcup.time.time', return_value=now+.3):
+                    bot.place_bilateral(st)
+                raw.bulk_cancel.assert_not_called()
+                self.assertEqual(st.bid_oid if buy else st.ask_oid, 123)
+                self.assertEqual(st.pending_reprices, {})
 
     def test_empty_plan_during_a_rotation_still_cancels_the_bid(self):
         bot, st, raw, now = self.fixture(buy=True)

@@ -300,7 +300,8 @@ class BotConfig:
     maker_opening_rest_sec: float = 2.0  # Preserve opening queue; risk pulls/exits bypass.
     maker_requote_delay_sec: float = .05  # Confirmed normal cancels still require fresh account reconciliation.
     maker_reprice_confirm_sec: float = .25  # Ignore brief passive-price flicker; risk pulls bypass.
-    maker_drain_reprice_min_bps: float = 3.0  # Freeze a rotation exit ask until the book moves this far.
+    maker_reprice_min_bps: float = 1.0  # Keep a quote until its target improves this much.
+    maker_drain_reprice_min_bps: float = 3.0  # Wider freeze for an exit ask.
     maker_spread_pct: Optional[float] = None  # Total quote spread in percent; None keeps CLI offset pricing.
     auto_max_spread_bps: Optional[float] = None
     two_sided: bool = False
@@ -659,9 +660,10 @@ class HyperliquidSpreadBot:
             if self.risk_block_reason(st, closing_inventory=not buy):
                 return  # A new risk/stop condition must still pull the quote.
             request = self.bilateral_requests(st).get(buy)
-            rotation_drain = "low executed" in str(getattr(self, "exit_reason", "")).lower()
-            min_bps = (self.cfg.maker_drain_reprice_min_bps
-                       if not buy and rotation_drain else 0.0)
+            if not buy and self.rotation_requested():
+                min_bps = self.cfg.maker_drain_reprice_min_bps
+            else:
+                min_bps = self.cfg.maker_reprice_min_bps
             if self._resting_at_target(st, buy, request, min_bps):
                 st.pending_reprices.pop(side, None)
                 raise SubmissionSkipped('Queue preserved: resting quote already at target')
@@ -2435,6 +2437,7 @@ class HyperliquidSpreadBot:
         # A low-fill rotation ask is frozen until the book moves materially:
         # chasing a drifting ask loses queue and sells lower.
         rotation_drain = "low executed" in str(getattr(self, "exit_reason", "")).lower()
+        exit_requested = self.rotation_requested()
         # Prioritize selling existing inventory; never sell shares not owned.
         for buy in (False, True):
             side = "bid" if buy else "ask"
@@ -2448,7 +2451,8 @@ class HyperliquidSpreadBot:
                 # or burn queue on a one-tick difference.
                 target = float(req["limit_px"]) if req else 0.0
                 min_bps = (self.cfg.maker_drain_reprice_min_bps
-                           if not buy and rotation_drain else 0.0)
+                           if not buy and exit_requested
+                           else self.cfg.maker_reprice_min_bps)
                 keep = self._resting_at_target(st, buy, req, min_bps)
                 if keep:
                     st.pending_reprices.pop(side, None)
@@ -2477,7 +2481,7 @@ class HyperliquidSpreadBot:
                         return
                 # Normal repricing preserves queue age. Budget/risk/drain pulls
                 # bypass this hold, as do quotes which are no longer passive.
-                urgent_sell = not buy and bool(self.rotation_requested()
+                urgent_sell = not buy and bool(exit_requested
                     or self.risk_block_reason(st, closing_inventory=False))
                 preserve_queue = (not urgent_sell or (not buy and rotation_drain))
                 if (req and passive and preserve_queue
@@ -2496,7 +2500,7 @@ class HyperliquidSpreadBot:
                         continue
                 if self.cfg.live:
                     self.cancel_bilateral_side(st, buy,
-                        "drain" if self.rotation_requested() else "requote" if req else "limit", target_px=target if req else None)
+                        "drain" if exit_requested else "requote" if req else "limit", target_px=target if req else None)
                 return
             if not req or buy and time.time() < st.opening_rearm_until:
                 continue
