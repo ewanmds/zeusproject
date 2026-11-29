@@ -115,6 +115,30 @@ class OutcomeFunds:
         with self.transaction():
             return sum(finite(row["usd"]) for row in self.read()["reserved"].values())
 
+    def opening_claim(self, group_id, usd):
+        """Publish nominal demand separately from reservations for submitted orders."""
+        path = self.root / "opening" / f"{self.session_id}.json"
+        if usd > 0:
+            atomic_json(path, {"group": group_id, "usd": usd, "expires": time.time() + 12})
+        else:
+            path.unlink(missing_ok=True)
+
+    def peer_opening_usdc(self, group_id):
+        with self.transaction():
+            peers = {}
+            now = time.time()
+            for path in (self.root / "opening").glob("*.json"):
+                if path.stem == self.session_id:
+                    continue
+                try:
+                    row = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
+                group = row["group"]
+                if group != group_id and finite(row["expires"]) > now:
+                    peers[group] = max(peers.get(group, 0), finite(row["usd"]))
+            return sum(peers.values())
+
     def resolve(self, cloids):
         with self.transaction():
             data = self.read()

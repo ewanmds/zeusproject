@@ -60,6 +60,8 @@ class OutcomeRotation:
                          inventory_blocked_since=0.0,
                          last_rank_check=0.0,
                          market_rank=selection.get("rank"))
+            group["config"]["outcome_policy"] = config.get("outcome_policy", "legacy")
+            group.pop("adaptive_rotation_read", None)
             group["members"].add(session["session_id"])
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._loop, name="outcome-auto-rotation", daemon=True)
@@ -290,6 +292,7 @@ class OutcomeRotation:
                     "Auto rotation group %s failed", group_id)
 
     def _tick_group(self, group_id, now):
+        from zeus.outcome_adaptive import adaptive_rank, confirm_rotation, project_candidate, rotation_gain
         from zeus.outcome_flow import scanner
         with self.lock:
             group = self.groups.get(group_id)
@@ -299,6 +302,7 @@ class OutcomeRotation:
             if str(group.get("reason", "")).startswith("Auto: reprise après erreur interne"):
                 group["reason"] = ""
             config = dict(group["config"])
+            policy = config.get("outcome_policy", "legacy")
             state = group["state"]
         status = self.owner.status()
         current = self._current_bot(group_id, status)
@@ -452,7 +456,7 @@ class OutcomeRotation:
                     # has not filled once. As soon as the short no-fill grace
                     # expires, compare with the best market that is actually
                     # free and move there without waiting for a fill.
-                    if now-group["started"] < deadline:
+                    if now-group["started"] < (max(60, deadline) if policy == "adaptive" else deadline):
                         return
                     promote = True
                 else:
@@ -461,13 +465,16 @@ class OutcomeRotation:
                     if current.get("execution_state") == "Insufficient USDC":
                         group["reason"] = "Available USDC below full order size"
                         return
-                    if (current.get("last_fill_at")
-                            and now-current["last_fill_at"] < min(30, window/3)):
+                    last_fill = current.get("last_fill_at") or 0
+                    if policy == "adaptive":
+                        last_fill = max(last_fill, group["last_leg_fill_at"])
+                    if last_fill and now - last_fill < min(30, window/3):
+                        group.pop("adaptive_rotation_read", None)
                         group["reason"] = ""
                         return
                     threshold = config.get("auto_min_fill_usd_per_min")
                     threshold = config["order_size_usd"] if threshold is None else float(threshold)
-                    if group["fill_rate"] >= threshold:
+                    if policy != "adaptive" and group["fill_rate"] >= threshold:
                         # A market that is actually producing fills keeps its
                         # queue. Rotation is only for stalled legs, not for
                         # chasing a slightly better rank and losing fills.
@@ -489,6 +496,8 @@ class OutcomeRotation:
 
         context = getattr(getattr(self.owner, 'manager', None), 'account_context', None)
         position_before_scan = current.get('position_usd')
+        fill_keys = ("fills", "last_fill_at", "volume_usd")
+        fills_before_scan = tuple(current.get(key) for key in fill_keys)
         account = context.account if context else os.getenv('WALLET_ADDRESS_OUTCOME', '').strip()
         snapshot = scanner.snapshot(config["outcome_side"], config["order_size_usd"],
                                     config.get("auto_max_spread_bps", 10),
@@ -498,6 +507,7 @@ class OutcomeRotation:
                 group = self.groups.get(group_id)
                 if group is not None and not group.get("cancelled"):
                     group["promote_check"] = False
+                    group.pop("adaptive_rotation_read", None)
                     group["last_rank_check"] = now
             return
         busy = {b["market"] for b in status.get("bots", [])
@@ -511,6 +521,12 @@ class OutcomeRotation:
             results = dict(group.get("market_results", {}))
         ranked = sorted(snapshot["candidates"],
                         key=lambda r: candidate_rank(r, results, now))
+        if policy != "legacy":
+            projected = [project_candidate(row, config["order_size_usd"], config["max_position_usd"])
+                         for row in ranked]
+            projected.sort(key=lambda row: adaptive_rank(row, results, now))
+            if policy == "adaptive":
+                ranked = projected
         top = next((r for r in ranked if r["market"] not in busy
                     and r["market"] != current["market"]
                     and self.candidate_allowed(group_id, r["market"], now)), None)
@@ -530,6 +546,7 @@ class OutcomeRotation:
                 if (not latest or not latest.get('running')
                         or latest.get('phase') != 'running' or latest.get('stale')):
                     group["promote_check"] = False
+                    group.pop("adaptive_rotation_read", None)
                     return
                 promote = bool(group.get("promote_check"))
                 group["promote_check"] = False
@@ -542,18 +559,31 @@ class OutcomeRotation:
                 else:
                     group["inventory_blocked_since"] = 0.0
                 latest_pos, current_pos = latest.get('position_usd'), position_before_scan
-                if (isinstance(latest_pos, (int, float)) and not isinstance(latest_pos, bool)
+                if (tuple(latest.get(key) for key in fill_keys) != fills_before_scan
+                        or isinstance(latest_pos, (int, float)) and not isinstance(latest_pos, bool)
                         and isinstance(current_pos, (int, float)) and not isinstance(current_pos, bool)
                         and math.isfinite(latest_pos) and math.isfinite(current_pos)
                         and latest_pos > current_pos + 1e-9):
+                    group.pop("adaptive_rotation_read", None)
                     group['reason'] = "Rotation annulée: fill pendant le scan"
                     return
+                if policy == "shadow":
+                    shadow_top = next((row for row in projected if row["market"] not in busy
+                                       and row["market"] != current["market"]
+                                       and self.candidate_allowed(group_id, row["market"], now)), None)
+                    shadow_current = next((row for row in projected if row["market"] == current["market"]), None)
+                    from zeus.outcome_experiment import capture_event
+                    capture_event("rotation_shadow", current["market"], {
+                        "candidate": (shadow_top or {}).get("market"),
+                        "gain": rotation_gain(shadow_top, shadow_current, group["fill_rate"],
+                                              latest.get("position_qty") or 0, time.time())})
                 # Publish what this leg sees so the card can show
                 # "#current -> #best" instead of sitting silently.
                 group["market_rank"] = (current_candidate or {}).get("rank")
                 group["best_rank"] = (top or {}).get("rank")
                 group["best_market"] = (top or {}).get("market")
                 if top is None:
+                    group.pop("adaptive_rotation_read", None)
                     group["last_rank_check"] = now
                     blocked = next((r for r in ranked if r["market"] != current["market"]),
                                    None)
@@ -572,6 +602,16 @@ class OutcomeRotation:
                 better = (current_rank is None or top_rank is None
                           or int(top_rank) < int(current_rank))
                 group["last_rank_check"] = now
+                if policy == "adaptive":
+                    qty = latest.get("position_qty")
+                    current_book = current_candidate or {"book_updated_at": latest.get("adaptive_book_at") or 0}
+                    gain = rotation_gain(top, current_book, group["fill_rate"], qty, time.time()) if qty is not None else None
+                    better = confirm_rotation(group, top["market"], bool(gain and gain[1]), now,
+                                              snapshot.get("updated_at", now))
+                    if not better:
+                        group["reason"] = ("Rotation : confirmation du gain de volume" if gain and gain[1]
+                                           else "Rotation : gain insuffisant ou carnet non confirmé")
+                        return
                 if not better:
                     # Never rotate to a lower-volume market: the current
                     # one already is the best free market.

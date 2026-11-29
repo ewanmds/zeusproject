@@ -55,6 +55,8 @@ def build_config(public, safety_file, stop_file=None, funds_root=None):
         auto_max_spread_bps=public.get("auto_max_spread_bps", 10) if public.get("selection_mode") == "auto" else None,
         two_sided=public.get("two_sided", False),
         full_size_quotes=public.get("full_size_quotes", public.get("selection_mode") == "auto"),
+        outcome_policy=public.get("outcome_policy", "legacy"),
+        auto_group_id=public.get("auto_group_id", ""),
         session_expires_at=public.get('session_expires_at'), target_volume_usd=public.get('target_volume_usd'),
         session_volume_carry=public.get('session_volume_carry', 0),
         signing_root=os.getenv('ZEUS_SIGNING_ROOT') or None,
@@ -91,8 +93,10 @@ def run_worker(config_path, bot_factory=None):
     started = time.time()
     metadata = read_json(journal)
     telemetry = OutcomeTelemetry(stats_file)
+    last_claim_at = last_capture_at = 0.0
 
     def publish(final=False):
+        nonlocal last_claim_at, last_capture_at
         snap = bot.export_dashboard_stats() if bot is not None else {}
         if snap is None:
             return  # never refresh the timestamp of stale data
@@ -107,6 +111,33 @@ def run_worker(config_path, bot_factory=None):
             if reason and not drain.exists():
                 atomic_json(drain, {'requested_at': time.time(), 'reason': reason, 'session_finished': True})
                 bot.wake.set()
+        funds = getattr(bot, "funds", None)
+        if funds is not None and cfg.auto_group_id and (final or time.monotonic() - last_claim_at >= 4):
+            last_claim_at = time.monotonic()
+            try:
+                funds.opening_claim(cfg.auto_group_id, cfg.order_usd if not final and snap.get('first_opening_wait') else 0)
+            except OSError:
+                pass  # Claim telemetry must never delay Stop or final accounting.
+        if cfg.auto_group_id and os.getenv("ZEUS_OUTCOME_CAPTURE") and (final or time.monotonic() - last_capture_at >= 4):
+            from zeus.outcome_experiment import capture_event
+            last_capture_at = time.monotonic()
+            drain_path = runtime / "drain.json"
+            try:
+                drain = read_json(drain_path) if drain_path.exists() else {}
+            except (OSError, ValueError):
+                drain = {}
+            started_drain = drain.get("requested_at") if drain.get("reason", "").startswith("low executed") else None
+            capture_event("session", cfg.symbols[0], {
+                "session": metadata["session_id"], "group": cfg.auto_group_id, "policy": cfg.outcome_policy,
+                "nominal": cfg.order_usd, "cap": cfg.max_position_usd,
+                "phase": lifecycle.get("phase"), "reason": snap.get("blocked_reason"),
+                "action": snap.get("last_action"), "shadow": snap.get("adaptive_shadow"),
+                "shadow_market": public["config"].get("shadow_market"),
+                "rotation_requested": bool(started_drain),
+                "drain_duration": max(0, time.time() - started_drain)
+                    if final and started_drain and lifecycle.get("cleanup_confirmed") else None,
+                "residual": bool(final and getattr(bot.safety, "metadata", {}).get("residual_dust")),
+            })
         return telemetry.final(payload) if final else telemetry.write(payload)
 
     def monitor():

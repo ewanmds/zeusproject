@@ -526,12 +526,14 @@ class OutcomeSupervisor:
                 if (coin := row["coin"]).startswith("+") and finite(row["total"]) > 0}
 
     def start(self, request, *, rotation_group=None, seed=None):
+        from zeus.outcome_adaptive import account_policy, adaptive_rank, project_candidate
         self.rotation.assert_admission(rotation_group)
         from zeus import outcomes
         if getattr(request, "exec_mode", "maker") != "maker":
             raise ValueError("Outcome sessions are post-only maker only")
         selected = str(request.market or "").strip()
         selection = None
+        policy = account_policy(self.root) if request.selection_mode == "auto" else "legacy"
         context = getattr(self.manager, 'account_context', None)
         account = context.account if context else os.getenv("WALLET_ADDRESS_OUTCOME", "").strip()
         if not account or not (context.private_key if context else os.getenv("PRIVATE_KEY_OUTCOME", "").strip()):
@@ -548,8 +550,16 @@ class OutcomeSupervisor:
             busy = {b["market"] for b in self.status()["bots"]
                     if b.get("running") or not b.get("cleanup_confirmed")}
             busy.update(self.held_outcome_markets(account))
-            selection = next((r for r in snapshot["candidates"] if r["market"] not in busy
-                              and self.rotation.candidate_allowed(rotation_group, r["market"])), None)
+            eligible = [r for r in snapshot["candidates"] if r["market"] not in busy
+                        and self.rotation.candidate_allowed(rotation_group, r["market"])]
+            if policy != "legacy" and eligible:
+                with self.rotation.lock:
+                    results = dict(self.rotation.groups.get(rotation_group, {}).get("market_results", {}))
+                proposed = sorted((project_candidate(row, request.order_size_usd, request.max_position_usd)
+                                   for row in eligible), key=lambda row: adaptive_rank(row, results, time.time()))
+                if policy == "adaptive":
+                    eligible = [row for row in proposed if row.get("executable_usd_min", 0) > 0]
+            selection = next(iter(eligible), None)
             if selection is None:
                 raise ValueError("Aucun marché éligible libre de session ou d’inventaire Outcome")
             selected = selection["market"]
@@ -568,6 +578,9 @@ class OutcomeSupervisor:
         if blocked_outcome(resolved):
             raise ValueError("Fed interest-rate markets are excluded")
         public = request.model_dump()
+        public["outcome_policy"] = policy
+        if selection and policy == "shadow":
+            public["shadow_market"] = proposed[0]["market"]
         if seed:
             # A recovered leg keeps the logical session identity and may opt
             # back into low-fill rotation even with an explicit market.

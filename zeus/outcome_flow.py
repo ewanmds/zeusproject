@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
+import os
 import statistics
 import threading
 import time
@@ -113,7 +114,9 @@ def flow_metrics(trades, now):
             "buy_events_1m": directions['B'], "sell_events_1m": directions['A'],
             "median_gap_sec": cadence,
             "buy_tokens_1m": sum(q for _, _, q, s in recent if s == "B"),
-            "sell_tokens_1m": sum(q for _, _, q, s in recent if s == "A")}
+            "sell_tokens_1m": sum(q for _, _, q, s in recent if s == "A"),
+            "buy_tokens_5m": sum(q for _, _, q, s in values if s == "B"),
+            "sell_tokens_5m": sum(q for _, _, q, s in values if s == "A")}
 
 
 def before_event(row, now):
@@ -209,6 +212,10 @@ class OutcomeFlowScanner:
             if rows != self.rows:
                 self.catalog_revision += 1
             self.rows, self.catalog_at = rows, now
+            if os.getenv("ZEUS_OUTCOME_CAPTURE"):
+                from zeus.outcome_experiment import capture_event
+                capture_event("catalog", "", [{key: row.get(key, "") for key in
+                    ("id", "category", "description", "question_description")} for row in rows.values()])
             for coin in list(self.history):
                 if int(coin[1:])//10 not in rows:
                     self.history.pop(coin, None)
@@ -379,6 +386,9 @@ class OutcomeFlowScanner:
                         self.books[coin] = (now, data)
                         self.book_received[coin] = now
                         self.book_live[coin] = self.generation
+                        if os.getenv("ZEUS_OUTCOME_CAPTURE"):
+                            from zeus.outcome_experiment import capture_book
+                            capture_book(coin, data)
                         if coin in self.book_watch:
                             # A delivered book is proof the subscription works,
                             # even if its ack frame was lost.
@@ -428,6 +438,9 @@ class OutcomeFlowScanner:
                             history.popleft()
                         history.append(dict(trade))
                         self.updated_at = now
+                        if os.getenv("ZEUS_OUTCOME_CAPTURE"):
+                            from zeus.outcome_experiment import capture_trade
+                            capture_trade(trade)
                 except (KeyError, TypeError, ValueError):
                     continue
 
@@ -469,6 +482,9 @@ class OutcomeFlowScanner:
                 self.books[coin] = (received, book)
                 self.book_received[coin] = received
                 self.book_live.pop(coin, None)
+            if os.getenv("ZEUS_OUTCOME_CAPTURE"):
+                from zeus.outcome_experiment import capture_book
+                capture_book(coin, book)
             return book
         except (requests.RequestException, ValueError):
             return cached[1] if cached else None
@@ -796,6 +812,10 @@ class OutcomeFlowScanner:
                     book_updated_at=book_now if live else (
                         received if received is not None else float(book['time'])/1000),
                     queue_proxy_sec=max(wait_buy, wait_sell))
+                from zeus.outcome_adaptive import flow_per_minute
+                item.update(bid_queue_tokens=bq, ask_queue_tokens=aq,
+                            sell_flow_into_bid_tokens_min=flow_per_minute(item, "sell"),
+                            buy_flow_tokens_min=flow_per_minute(item, "buy"))
                 try:
                     item.update(candidate_cost(item, base_rate))
                 except (ValueError, TypeError, KeyError):

@@ -34,6 +34,8 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from zeus.outcome_experiment import capture_event
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -308,6 +310,8 @@ class BotConfig:
     auto_max_spread_bps: Optional[float] = None
     two_sided: bool = False
     full_size_quotes: bool = False
+    outcome_policy: str = "legacy"
+    auto_group_id: str = ""
     session_expires_at: Optional[float] = None
     target_volume_usd: Optional[float] = None
     session_volume_carry: float = 0
@@ -391,6 +395,10 @@ class MarketState:
     book_bids: List[Tuple[float, float]] = field(default_factory=list)
     book_asks: List[Tuple[float, float]] = field(default_factory=list)
     book_depth_ts: float = 0.0
+    adaptive_trades: deque = field(default_factory=lambda: deque(maxlen=2000))
+    adaptive_flow_at: float = 0.0
+    adaptive_buy_flow: float = 0.0
+    adaptive_sell_flow: float = 0.0
     pending_until: float = 0.0
     pending_side: str = ""
     reconcile_required: bool = False
@@ -680,6 +688,9 @@ class HyperliquidSpreadBot:
             if request and target is not None and abs(float(request['limit_px'])-target) > 1e-12:
                 st.pending_reprices.pop(side, None)
                 raise SubmissionSkipped('Target changed during signing wait; re-evaluate')
+            if (self.cfg.outcome_policy == "adaptive" and not self.rotation_requested()
+                    and request and not self._adaptive_quote_gains(st, buy, request)):
+                raise SubmissionSkipped("Queue preserved: replacement gain no longer confirmed")
 
     @staticmethod
     def patch_outcome_assets(info: Info, outcome_meta: Dict[str, Any]) -> None:
@@ -1434,6 +1445,8 @@ class HyperliquidSpreadBot:
         for symbol in self.states:
             self.ws_info.subscribe({"type": "bbo", "coin": symbol}, self.on_bbo)
             self.ws_info.subscribe({"type": "l2Book", "coin": symbol}, self.on_l2_book)
+            if self.cfg.worldcup and self.cfg.outcome_policy != "legacy":
+                self.ws_info.subscribe({"type": "trades", "coin": symbol}, self.on_market_trades)
         if self.cfg.account_address:
             self.ws_info.subscribe({"type": "userEvents", "user": self.cfg.account_address}, self.on_user_events)
             self.ws_info.subscribe({"type": "userFills", "user": self.cfg.account_address}, self.on_user_fills)
@@ -1531,6 +1544,39 @@ class HyperliquidSpreadBot:
             self.wake.set()
         except Exception:
             return
+
+    def on_market_trades(self, data):
+        with self.lock:
+            for trade in data.get("data", ()):
+                st = self.states.get(trade.get("coin"))
+                if st is not None:
+                    st.adaptive_trades.append(trade)
+
+    def _adaptive_flow(self, st, now):
+        from zeus.outcome_adaptive import flow_per_minute
+        from zeus.outcome_flow import flow_metrics
+        if now - st.adaptive_flow_at >= 1:
+            flow = flow_metrics(st.adaptive_trades, now)
+            st.adaptive_buy_flow = flow_per_minute(flow, "buy")
+            st.adaptive_sell_flow = flow_per_minute(flow, "sell")
+            st.adaptive_flow_at = now
+        return st.adaptive_sell_flow, st.adaptive_buy_flow
+
+    def _adaptive_quote_gains(self, st, buy, request):
+        from zeus.outcome_adaptive import expected_quote_value
+        now = time.time()
+        levels = st.book_bids if buy else st.book_asks
+        if (not levels or now - st.book_depth_ts > self.cfg.stale_sec
+                or levels[0][0] != (st.bid if buy else st.ask)):
+            return None
+        side = "bid" if buy else "ask"
+        quantity = getattr(st, side + "_quantity")
+        old_price = getattr(st, "quoted_" + side)
+        rates = self._adaptive_flow(st, now)
+        flow = rates[0 if buy else 1]
+        kept = expected_quote_value(levels, old_price, quantity, quantity, buy, st.adaptive_trades, now, flow)
+        moved = expected_quote_value(levels, request["limit_px"], request["sz"], 0, buy, st.adaptive_trades, now, flow)
+        return moved >= kept * 1.20 and moved > kept if kept is not None and moved is not None else None
 
     @staticmethod
     def _depth_levels(rows):
@@ -1849,6 +1895,15 @@ class HyperliquidSpreadBot:
                 self.stats.fees_paid += fee
                 self.stats.gross_closed_pnl += closed
                 self.stats.fills += 1
+                if self.cfg.auto_group_id:
+                    raw_oid = str(fill.get("oid") or "")
+                    oid = int(raw_oid) if raw_oid.isdecimal() else 0
+                    capture_event("fill", state.spec.symbol, {
+                        "session": self.safety.session_id, "policy": self.cfg.outcome_policy,
+                        "tid": tid, "oid": oid, "crossed": fill.get("crossed"),
+                        "owned": oid in getattr(self.safety, "owned", ()),
+                        "stamp": safe_float(fill.get("time")) / 1000 or time.time(),
+                        "volume": px * sz, "gross": closed, "fee": fee})
                 self.last_fill_at = max(getattr(self, "last_fill_at", 0), safe_float(fill.get("time"))/1000 or time.time())
                 self.stats.best_net_pnl = max(self.stats.best_net_pnl, self.stats.net_pnl)
 
@@ -2405,7 +2460,8 @@ class HyperliquidSpreadBot:
         # An exit sells the whole attributable inventory at the best ask.
         # Normal quoting keeps the configured order-size bound.
         available = min(math.floor(st.available_position + held_ask), math.floor(st.position))
-        sell_qty = available if draining else min(available, self._standard_ask_size(ask))
+        sell_qty = available if draining or self.cfg.outcome_policy == "adaptive" else min(
+            available, self._standard_ask_size(ask))
         if 0 < sell_qty < available and (available - sell_qty) * ask < EXCHANGE_MIN_ORDER_USD:
             sell_qty = available
         # A new sell below the venue minimum is rejected. Keep an already
@@ -2453,6 +2509,22 @@ class HyperliquidSpreadBot:
         venue_minimum = max(1, math.ceil(EXCHANGE_MIN_ORDER_USD / bid))
         target = max(1, math.floor(self.cfg.order_usd / bid))
         buy_qty = min(target, math.floor(min(free, remaining)/bid))
+        if (self.cfg.outcome_policy != "legacy" and getattr(self, "funds", None)
+                and st.book_bids and st.book_asks
+                and time.time() - st.book_depth_ts <= self.cfg.stale_sec
+                and st.book_bids[0][0] == bid and st.book_asks[0][0] == ask):
+            from zeus.outcome_adaptive import choose_size
+            peers = self.funds.peer_opening_usdc(self.cfg.auto_group_id)
+            capacity = min(remaining * bid / max(st.mid, bid), max(0, free - peers))
+            sell_flow, buy_flow = self._adaptive_flow(st, time.time())
+            qty, estimate = choose_size(self.cfg.order_usd, capacity, bid, ask,
+                max(0, st.book_bids[0][1] - (st.bid_quantity if st.quoted_bid == bid else 0)),
+                max(0, st.book_asks[0][1] - (st.ask_quantity if st.quoted_ask == ask else 0)),
+                sell_flow, buy_flow)
+            if self.cfg.outcome_policy == "adaptive" and qty > buy_qty:
+                buy_qty = qty
+            elif self.cfg.outcome_policy == "shadow":
+                st.adaptive_shadow = {"bid_qty": qty, "estimate": estimate}
         # A partial bid down to the venue minimum is valid and keeps volume
         # alive when free USDC or the remaining cap is below one full order.
         # Requiring the full configured size here starved every later bid.
@@ -2488,6 +2560,9 @@ class HyperliquidSpreadBot:
                     self._mark_terminal(oid)
                     st.last_cancel = dict(at=time.time(), side=side, oid=int(oid), price=quoted,
                                           quantity=quantity, reason=reason, target_price=target_px)
+                    if self.cfg.auto_group_id:
+                        capture_event("cancel", st.spec.symbol, {"session": self.safety.session_id,
+                            "policy": self.cfg.outcome_policy, "oid": int(oid), "reason": reason})
                     st.pending_reprices.pop(side, None)
                     if getattr(st, f"{side}_oid") == oid:
                         setattr(st, f"{side}_oid", None)
@@ -2563,6 +2638,12 @@ class HyperliquidSpreadBot:
             quoted = getattr(st, f"quoted_{side}")
             if oid:
                 passive = quoted < st.ask if buy else quoted > st.bid
+                if (buy and self.cfg.outcome_policy == "adaptive"
+                        and st.position * max(st.mid, st.bid) + st.bid_quantity * quoted
+                        > self.cfg.max_position_usd + 1e-9):
+                    if self.cfg.live:
+                        self.cancel_bilateral_side(st, True, "inventory cap")
+                    return
                 # Keep a resting order that is already at least as good as the
                 # target and still passive: never cancel our own better quote
                 # or burn queue on a one-tick difference.
@@ -2615,6 +2696,14 @@ class HyperliquidSpreadBot:
                         continue
                     if now-pending[2] < self.cfg.maker_reprice_confirm_sec:
                         continue
+                if req and passive and not urgent_sell and self.cfg.outcome_policy != "legacy":
+                    improves = self._adaptive_quote_gains(st, buy, req)
+                    if self.cfg.outcome_policy == "adaptive" and not improves:
+                        st.last_action = "File conservée : gain de débit insuffisant ou incertain"
+                        continue
+                    if self.cfg.outcome_policy == "shadow":
+                        st.adaptive_shadow = {**getattr(st, "adaptive_shadow", {}),
+                                              side + "_reprice": improves}
                 if self.cfg.live:
                     self.cancel_bilateral_side(st, buy,
                         "drain" if exit_requested else "requote" if req else "limit", target_px=target if req else None)
@@ -2780,6 +2869,9 @@ class HyperliquidSpreadBot:
                 if index < len(statuses) and statuses[index] == "success":
                     cancelled.setdefault(req["coin"], set()).add(int(req["oid"]))
                     self._mark_terminal(req["oid"])
+                    if self.cfg.auto_group_id:
+                        capture_event("cancel", req["coin"], {"session": self.safety.session_id,
+                            "policy": self.cfg.outcome_policy, "oid": int(req["oid"]), "reason": reason})
                 else:
                     with self.lock:
                         self.states[req["coin"]].reconcile_required = True
@@ -2944,6 +3036,13 @@ class HyperliquidSpreadBot:
         errors: List[str] = []
         fills: List[str] = []
         for req, status in zip(reqs, statuses):
+            if self.cfg.auto_group_id and isinstance(status, dict):
+                ack = status.get("resting") or status.get("filled") or {}
+                if ack.get("oid"):
+                    capture_event("order", st.spec.symbol, {"session": self.safety.session_id,
+                        "policy": self.cfg.outcome_policy, "oid": int(ack["oid"]),
+                        "buy": req["is_buy"], "price": req["limit_px"], "qty": req["sz"],
+                        "reason": "maker requote" if st.last_cancel else "maker placement"})
             if isinstance(status, dict) and "resting" in status:
                 oid = int(status["resting"]["oid"])
                 self._clear_terminal(oid)  # exchange proves it is live
@@ -3219,6 +3318,12 @@ class HyperliquidSpreadBot:
                        "last_cancel": dict(st.last_cancel) or None} for st in self.states.values()]
             active_state = next(iter(self.states.values()), None)
             execution_state, blocked_reason = self.execution_status(active_state)
+            opening_wait = bool(active_state and self.cfg.auto_group_id and stats.fills == 0
+                and self.safety.phase == "running" and not self.rotation_requested()
+                and active_state.position <= 1e-9 and not active_state.bid_oid
+                and not active_state.reconcile_required and self._book_fresh(active_state)
+                and not self.risk_block_reason(active_state, closing_inventory=False)
+                and not self.dust_cap_reason(active_state))
 
             return {
                 "status": self.status,
@@ -3232,6 +3337,10 @@ class HyperliquidSpreadBot:
                 "last_action": "; ".join(state.last_action for state in self.states.values() if state.last_action),
                 "execution_state": execution_state,
                 "blocked_reason": blocked_reason,
+                "first_opening_wait": opening_wait,
+                "outcome_policy": self.cfg.outcome_policy,
+                "adaptive_book_at": active_state.book_depth_ts if active_state else 0,
+                "adaptive_shadow": getattr(active_state, "adaptive_shadow", None),
                 "quotes": quotes,
                 "inventory_risk_context": [{
                     "market": st.spec.symbol,
@@ -3307,12 +3416,13 @@ class HyperliquidSpreadBot:
         dust_reason = self.dust_cap_reason(st)
         if dust_reason and not st.ask_oid:
             return "Dust cap", dust_reason
+        queue_note = st.last_action if self.cfg.outcome_policy == "adaptive" and st.last_action.startswith("File conservée") else ""
         if st.bid_oid and st.ask_oid:
-            return "Bid + Ask", risk or ""
+            return "Bid + Ask", risk or queue_note
         if st.bid_oid:
-            return "Bid working", risk or ""
+            return "Bid working", risk or queue_note
         if st.ask_oid:
-            return "Ask working", risk or ""
+            return "Ask working", risk or queue_note
         if risk:
             return "Spread too wide" if risk.startswith(("auto spread", "spread ")) else "Risk paused", risk
         if st.position > 0 and self.cfg.full_size_quotes and st.position*st.ask < 10.0:

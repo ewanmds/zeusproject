@@ -38,6 +38,37 @@ Rebuild the deployable copy with `node frontend/build.mjs` (writes `frontend/dis
 `config.js` in a build supplies `apiBase`, `apiToken` and an optional `wsUrl`;
 locally the page falls back to the current origin and asks for the access code.
 
+## Outcome Auto experiments
+
+The per-tenant operator setting is `outcome-policy.json` in the tenant state directory.
+It contains one `mode` field. Missing or invalid settings use `legacy`.
+
+| Mode | New Auto legs |
+| --- | --- |
+| `legacy` | Current selector, quoting, and sizing |
+| `shadow` | Current execution with experimental decisions recorded in capture |
+| `adaptive` | Experimental selector, rotation, queue retention, and sizing at the touch |
+
+Set `ZEUS_OUTCOME_CAPTURE` on the workspace service to collect its public market data
+and attributed execution telemetry. Use a dedicated directory per pilot. Captures
+are compressed in 10-minute segments with a 72-hour retention window and a 250 MiB
+rolling budget for closed segments. Changing policy applies to new Auto legs and
+keeps an ongoing exit on its original safety path.
+
+```powershell
+python -m zeus.outcome_experiment capture output/outcome-capture --hours 49 --side no --nominal 50
+python -m zeus.outcome_experiment replay output/outcome-capture --nominal 50 --funds 120 --cap 120
+python -m zeus.outcome_experiment report output/outcome-pilot
+python -m zeus.outcome_experiment promotion output/outcome-pilot
+```
+
+The standalone capture uses public data and requires no trading credentials. Replay
+compares conservative maker scenarios, including the inside-spread tick. It marks
+the sample insufficient until it covers 48 hours and 120 eligible windows. The live
+promotion report evaluates attributed fills from complete, single-group windows.
+The report leaves the tenant setting untouched. Authorize the live pilot separately
+before enabling adaptive execution.
+
 ## Layout
 
 - [zeus/server.py](zeus/server.py) — legacy private-dashboard API and shared
