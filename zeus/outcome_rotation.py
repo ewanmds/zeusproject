@@ -502,6 +502,8 @@ class OutcomeRotation:
             return
         busy = {b["market"] for b in status.get("bots", [])
                 if b["running"] or not b.get("cleanup_confirmed")}
+        if account:
+            busy.update(self.owner.held_outcome_markets(account))
         with self.lock:
             group = self.groups.get(group_id)
             if group is None:

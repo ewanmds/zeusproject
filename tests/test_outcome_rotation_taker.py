@@ -1,4 +1,5 @@
 """Bounded taker assist for a stalled automatic rotation. No exchange I/O."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -123,6 +124,30 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
         self.exchange.order.assert_not_called()
         self.assertIn("fresh book", st.last_action)
+
+    def test_quiet_l2_triggers_rest_and_only_fresh_depth_unlocks_the_exit(self):
+        for rest_age in (0.1, 4.0):
+            with self.subTest(rest_age=rest_age), ThreadPoolExecutor(max_workers=1) as pool:
+                now = time.time()
+                st = self.state(position=70, bid=.71067, ask=.71068)
+                st.ask_oid = 7
+                st.book_source = "l2"
+                st.last_book_ts = st.book_received_at = st.book_depth_ts = now - 9
+                self.bot.states = {st.spec.symbol: st}
+                self.bot.rest_backoff_until = self.bot.last_rest_sweep_ts = 0
+                self.bot.rest_pool = pool
+                self.bot.cancel_all = Mock()
+                self.bot.safety.metadata.pop("rotation_taker_cooldowns", None)
+                response = {"time": int((now-rest_age)*1000), "levels": [
+                    [{"px": "0.71067", "sz": "343"}], [{"px": "0.71068", "sz": "622"}]]}
+                with patch('zeus.bots.worldcup.read_info', return_value=response) as read:
+                    self.bot.refresh_rest_bbos()
+                    read.assert_called_once()
+                self.assertEqual(st.book_source, "rest")
+                self.assertEqual(st.book_bids, [(.71067, 343)])
+                self.assertEqual(st.book_depth_ts, response["time"] / 1000)
+                self.assertEqual(self.bot.maybe_rotation_taker_exit(st), rest_age < 1)
+                self.assertEqual(self.bot.cancel_all.call_count, int(rest_age < 1))
 
     def test_flat_fill_is_reconciled_immediately(self):
         st = self.state(position=0)

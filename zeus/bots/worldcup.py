@@ -887,7 +887,7 @@ class HyperliquidSpreadBot:
         # The IOC must be able to fill the whole lot at the bid. A thin touch
         # would only fill a part, then the cancelled ask would be re-posted and
         # the same cycle would repeat at the same price.
-        if (not st.book_bids
+        if (not st.book_bids or st.book_bids[0][0] != st.bid
                 or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
             st.last_action = "rotation maker: bid depth unknown"
             return False
@@ -1516,22 +1516,14 @@ class HyperliquidSpreadBot:
                 return
             stamp_ms = int(payload.get("time", 0) or 0)
 
-            def parse(rows):
-                out = []
-                for row in rows[:6]:
-                    px, sz = safe_float(row.get("px")), safe_float(row.get("sz"))
-                    if px > 0 and sz > 0:
-                        out.append((px, sz))
-                return out
-
             with self.lock:
                 for local_symbol, st in self.states.items():
                     if coin_matches(local_symbol, symbol):
                         if not st.update_bbo(bid, ask, stamp_ms):
                             return
                         st.book_source = "l2"
-                        st.book_bids = parse(levels[0])
-                        st.book_asks = parse(levels[1])
+                        st.book_bids = self._depth_levels(levels[0])
+                        st.book_asks = self._depth_levels(levels[1])
                         st.book_depth_ts = stamp_ms/1000.0 if stamp_ms else time.time()
                         if st.last_error.startswith("REST bbo"):
                             st.last_error = ""
@@ -1539,6 +1531,11 @@ class HyperliquidSpreadBot:
             self.wake.set()
         except Exception:
             return
+
+    @staticmethod
+    def _depth_levels(rows):
+        levels = [(safe_float(row.get("px")), safe_float(row.get("sz"))) for row in rows[:6]]
+        return [(px, sz) for px, sz in levels if math.isfinite(px) and math.isfinite(sz) and px > 0 and sz > 0]
 
     def refresh_rest_bbos(self, force: bool = False) -> None:
         if self.cfg.rest_bbo_hz <= 0:
@@ -1551,6 +1548,7 @@ class HyperliquidSpreadBot:
             return
         self.last_rest_sweep_ts = now
         draining = self.cfg.worldcup and self.rotation_requested()
+        auto_drain = draining and self._rotation_taker_intent()
         with self.lock:
             candidates = []
             for symbol, st in self.states.items():
@@ -1561,6 +1559,13 @@ class HyperliquidSpreadBot:
                         st.position * st.ask < EXCHANGE_MIN_ORDER_USD
                         or self._residual_ask_covers_position(st)):
                     should_refresh = should_refresh or not self._residual_book_fresh(st)
+                if (auto_drain and st.position >= 1
+                        and st.spread_bps <= self.cfg.rotation_taker_max_spread_bps):
+                    # The maker tolerates quiet WS books. A rotation IOC also
+                    # needs fresh depth from the very same snapshot as its bid.
+                    should_refresh = (should_refresh or age >= self.cfg.stale_sec
+                                      or now - st.book_depth_ts >= self.cfg.stale_sec
+                                      or not st.book_bids or st.book_bids[0][0] != st.bid)
                 if not should_refresh:
                     continue
                 priority = 0.0
@@ -1588,11 +1593,11 @@ class HyperliquidSpreadBot:
             requested_versions = {symbol: self.states[symbol].book_revision for symbol in symbols}
         if self.rest_pool:
             pool = self.rest_pool
-            futures = {pool.submit(self.fetch_rest_bbo, symbol): symbol for symbol in symbols}
+            futures = {pool.submit(self.fetch_rest_book, symbol): symbol for symbol in symbols}
             for future in as_completed(futures):
                 symbol = futures[future]
                 try:
-                    bid, ask = future.result()
+                    bids, asks, stamp_ms = future.result()
                 except RateLimited as exc:
                     self.rest_backoff_until = time.time() + max(
                         5.0, float(getattr(exc, 'retry_after', 0) or 0))
@@ -1605,7 +1610,7 @@ class HyperliquidSpreadBot:
                         if symbol in self.states:
                             self.states[symbol].last_error = f"REST bbo: {str(exc)[:80]}"
                     continue
-                if bid <= 0 or ask <= 0:
+                if not bids or not asks:
                     continue
                 with self.lock:
                     st = self.states.get(symbol)
@@ -1613,8 +1618,10 @@ class HyperliquidSpreadBot:
                         continue
                     st.last_rest_book_ts = time.time()
                     if (st.book_revision != requested_versions[symbol] or st.last_book_ts > requested_at
-                            or not st.update_bbo(bid, ask)):
+                            or not st.update_bbo(bids[0][0], asks[0][0], stamp_ms)):
                         continue  # A newer WS/L2 message won while REST was in flight.
+                    st.book_bids, st.book_asks = bids, asks
+                    st.book_depth_ts = stamp_ms / 1000.0 if stamp_ms else 0.0
                     st.book_source = "rest"
                     if st.last_error.startswith("REST bbo"):
                         st.last_error = ""
@@ -1623,7 +1630,7 @@ class HyperliquidSpreadBot:
             self.status = f"ws+rest live ({updated} books)"
             self.wake.set()
 
-    def fetch_rest_bbo(self, symbol: str) -> Tuple[float, float]:
+    def fetch_rest_book(self, symbol):
         try:
             book = read_info(self.cfg.base_url, {"type": "l2Book", "coin": symbol}, timeout=1.5)
         except requests.HTTPError as exc:
@@ -1635,7 +1642,16 @@ class HyperliquidSpreadBot:
         asks = levels[1] if len(levels) > 1 else []
         bid = safe_float(bids[0].get("px")) if bids else 0.0
         ask = safe_float(asks[0].get("px")) if asks else 0.0
-        return bid, ask
+        if bid <= 0 or ask < bid:
+            return [], [], 0
+        bid_depth, ask_depth = self._depth_levels(bids), self._depth_levels(asks)
+        if not bid_depth or not ask_depth or bid_depth[0][0] != bid or ask_depth[0][0] != ask:
+            return [], [], 0
+        return bid_depth, ask_depth, int(book.get("time") or 0)
+
+    def fetch_rest_bbo(self, symbol: str) -> Tuple[float, float]:
+        bids, asks, _ = self.fetch_rest_book(symbol)
+        return bids[0][0] if bids else 0.0, asks[0][0] if asks else 0.0
 
     def on_user_fills(self, data: Dict[str, Any]) -> None:
         try:
@@ -3269,6 +3285,11 @@ class HyperliquidSpreadBot:
             if intent and st.ask_oid and st.ask_oid == grace.get("oid") and remaining > 0:
                 return "Draining inventory", f"Reliquat : vente maker conservée ({math.ceil(remaining)} s)"
             if st.ask_oid:
+                if intent and st.spread_bps > self.cfg.rotation_taker_max_spread_bps:
+                    return ("Draining inventory", "Vente maker en attente · spread "
+                            f"{st.spread_bps:.2f} pb, seuil IOC {self.cfg.rotation_taker_max_spread_bps:g} pb")
+                if intent and st.last_action.startswith(("rotation taker: awaiting", "rotation maker: bid depth")):
+                    return "Draining inventory", "Vente maker en attente · vérification du carnet pour l’IOC"
                 return "Draining inventory", "Vente maker en attente d’exécution"
             reason = getattr(self, "exit_reason", "") or intent.get("reason") or "Maker exit requested"
             started = getattr(self, "exit_started", 0.0) or intent.get("requested_at", 0.0)

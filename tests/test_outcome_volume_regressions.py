@@ -23,7 +23,8 @@ class FlatRotationTests(unittest.TestCase):
                    execution_state='Bid working', last_fill_at=now-100)
         row.update(overrides)
         owner = SimpleNamespace(procs={'one': {'stop_file': str(Path(folder)/'stop')}},
-                                status=Mock(return_value={'bots': [row]}), start=Mock())
+                                status=Mock(return_value={'bots': [row]}), start=Mock(),
+                                held_outcome_markets=Mock(return_value=set()))
         rotation = OutcomeRotation(owner)
         with patch.object(rotation, '_loop'):
             rotation.register({'session_id': 'one'}, dict(selection_mode='auto', auto_rotate=True,
@@ -36,6 +37,17 @@ class FlatRotationTests(unittest.TestCase):
     def scan(self, now):
         return dict(ready=True, updated_at=now,
                     candidates=[dict(market='#111', queue_proxy_sec=10)])
+
+    def test_rotation_skips_a_market_with_existing_wallet_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rotation, owner, row, now = self.fixture(folder, running=False, cleanup_confirmed=True)
+            owner.held_outcome_markets.return_value = {'#111'}
+            with patch.dict('os.environ', {'WALLET_ADDRESS_OUTCOME': '0xabc'}), \
+                    patch('zeus.outcome_flow.scanner.snapshot', return_value=self.scan(now)):
+                rotation.tick(now=now)
+            owner.held_outcome_markets.assert_called_once_with('0xabc')
+            owner.start.assert_not_called()
+            rotation.close()
 
     def test_slow_volume_with_inventory_requests_exit_before_next_market(self):
         with tempfile.TemporaryDirectory() as folder:
