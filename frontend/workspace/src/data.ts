@@ -115,7 +115,7 @@ export class SnapshotStore {
     )
       return false;
     const old = this.current;
-    if (old?.source_id === frame.source_id && frame.revision < old.revision)
+    if (old?.source_id === frame.source_id && frame.revision <= old.revision)
       return false;
     if (old && old.source_id !== frame.source_id) {
       if (

@@ -29,11 +29,6 @@ const ProfileDropdown = lazy(() =>
     default: m.ProfileDropdown,
   })),
 );
-const GlobalSearch = lazy(() =>
-  import("./components/workspace/GlobalSearch").then((m) => ({
-    default: m.GlobalSearch,
-  })),
-);
 const SessionDetails = lazy(() =>
   import("./components/workspace/SessionDetails").then((m) => ({
     default: m.SessionDetails,
@@ -68,7 +63,6 @@ export default function App() {
   const [filter, setFilter] = useState("active"),
     [period, setPeriod] = useState(7),
     [now, setNow] = useState(Date.now());
-  const [searchOpen, setSearchOpen] = useState(false);
   const [actionErrors, setActionErrors] = useState({
     run: "",
     account: "",
@@ -79,7 +73,7 @@ export default function App() {
   const currentOwner = useRef(owner);
   currentOwner.current = owner;
   const sessions = w.snapshot?.sessions || [];
-  const { locale, setLocale, t } = useI18n();
+  const { t } = useI18n();
   const metrics = w.snapshot?.metrics;
   // Compare only client-side clocks: published_at comes from the server, and
   // any client/server skew would otherwise mark a healthy stream as delayed
@@ -114,7 +108,6 @@ export default function App() {
     });
   }
   useEffect(() => {
-    setSearchOpen(false);
     setNotice("");
     setActionErrors({ run: "", account: "", stop: "" });
     setReview(null);
@@ -156,7 +149,7 @@ export default function App() {
     };
   }, [owner, draft.strategy]);
   useEffect(() => {
-    if (!owner || draft.strategy !== "outcome") {
+    if (view !== "run" || !owner || draft.strategy !== "outcome") {
       setScanner(null);
       return;
     }
@@ -206,7 +199,7 @@ export default function App() {
       alive = false;
       Object.values(timers).forEach(clearTimeout);
     };
-  }, [owner, draft.strategy, draft.side, draft.order_usd, draft.spread_bps]);
+  }, [view, owner, draft.strategy, draft.side, draft.order_usd, draft.spread_bps]);
   useEffect(() => {
     let prefix = 0;
     const keyboard = (event: KeyboardEvent) => {
@@ -221,10 +214,6 @@ export default function App() {
         document.querySelector("dialog[open]")
       )
         return;
-      if (event.key === "/") {
-        event.preventDefault();
-        setSearchOpen(true);
-      }
       if (Date.now() - prefix < 900) {
         const target = (
           { l: "run", s: "sessions", p: "performance", c: "account" } as Record<
@@ -510,17 +499,6 @@ export default function App() {
         </a>
         {owner && <NavDock view={view} active={activeCount} />}
         <div className="header-actions">
-          <button
-            type="button"
-            className="locale-toggle"
-            onClick={() => setLocale(locale === "fr" ? "en" : "fr")}
-            aria-label={
-              locale === "fr" ? "Switch to English" : "Passer en français"
-            }
-            title={locale === "fr" ? "English" : "Français"}
-          >
-            {locale.toUpperCase()}
-          </button>
           {owner ? (
             <>
               <button
@@ -530,15 +508,6 @@ export default function App() {
               >
                 <i />
                 {stale ? t("header.refreshing") : t("header.live")}
-              </button>
-              <button
-                className="icon-btn search-launch"
-                aria-label={t("header.openSearch")}
-                onClick={() => setSearchOpen(true)}
-              >
-                <Icon name="search" size={19} />
-                <span className="search-label">{t("header.search")}</span>
-                <Kbd>/</Kbd>
               </button>
               <Suspense
                 fallback={
@@ -615,35 +584,6 @@ export default function App() {
       </main>
       {notice && (
         <Notification message={notice} onClose={() => setNotice("")} />
-      )}
-      {searchOpen && (
-        <Suspense
-          fallback={
-            <Modal
-              title="Rechercher dans Zeus"
-              onClose={() => setSearchOpen(false)}
-            >
-              <Pending label="Chargement de la recherche" />
-            </Modal>
-          }
-        >
-          <GlobalSearch
-            key={owner || "public"}
-            sessions={sessions}
-            markets={draft.strategy === "outcome" ? [] : markets}
-            onClose={() => setSearchOpen(false)}
-            onSelect={(result) => {
-              setSearchOpen(false);
-              if (result.session) {
-                navigate("sessions");
-                setSelected(result.session);
-              } else if (result.market) {
-                update("market", result.market);
-                navigate("run");
-              } else if (result.view) navigate(result.view);
-            }}
-          />
-        </Suspense>
       )}
       {walletModal && (
         <Modal
@@ -818,7 +758,7 @@ export default function App() {
           onClose={() => setShowHelp(false)}
         >
           <p className="keyboard-help">
-            <Kbd>/</Kbd> Recherche <Kbd>g</Kbd> puis <Kbd>s</Kbd> Sessions{" "}
+            <Kbd>g</Kbd> puis <Kbd>s</Kbd> Sessions{" "}
             <Kbd>Échap</Kbd> Fermer
           </p>
           <div className="help-steps">

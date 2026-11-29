@@ -236,17 +236,6 @@
   background: #94a3b808;
   box-shadow: 0 1px #94a3b815;
 }
-.search-launch {
-  display: flex;
-  gap: 8px;
-  width: auto;
-  padding-inline: 8px;
-}
-.search-label {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-}
 .keyboard-help {
   display: flex;
   align-items: center;
@@ -900,9 +889,6 @@
   }
 }
 @media (max-width: 1150px) {
-  .search-launch .keycap {
-    display: none;
-  }
   .header-actions {
     gap: 6px;
   }
@@ -927,9 +913,6 @@
   }
   .button.wallet-connected {
     padding-inline: 9px;
-  }
-  .search-launch {
-    padding-inline: 4px;
   }
   .view-switch {
     margin-left: 0;
@@ -985,13 +968,6 @@
   }
   .options-trigger {
     min-height: 52px;
-  }
-  .search-launch .keycap {
-    display: none;
-  }
-  .search-launch {
-    width: 40px;
-    height: 44px;
   }
   .header-actions .button.wallet-connected {
     font-size: 10px;
@@ -1069,12 +1045,6 @@
   .layro-dock a > svg,
   .switch-thumb {
     transition: none;
-  }
-}
-
-@media (max-width: 720px) {
-  .search-label {
-    display: none;
   }
 }
 
@@ -1191,37 +1161,6 @@
   margin: 1px 0 0;
   accent-color: var(--purple);
   flex-shrink: 0;
-}
-
-.locale-toggle {
-  display: inline-grid;
-  place-items: center;
-  min-width: 36px;
-  height: 36px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--muted);
-  font: inherit;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  cursor: pointer;
-}
-.locale-toggle:hover {
-  color: var(--text);
-  border-color: rgba(139, 92, 246, 0.4);
-}
-.locale-toggle:focus-visible {
-  outline: 2px solid var(--gold);
-  outline-offset: 2px;
-}
-@media (max-width: 720px) {
-  .locale-toggle {
-    min-width: 40px;
-    height: 40px;
-  }
 }
 
 .scanner-rank {
