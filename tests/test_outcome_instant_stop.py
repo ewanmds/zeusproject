@@ -174,7 +174,8 @@ class ManualCloseTests(unittest.TestCase):
     def test_outcome_close_uses_integer_inventory_and_bounded_ioc(self):
         bot = make_bot()
         bot.safety = self.latch()
-        bot.fetch_rest_bbo = Mock(return_value=(.50, .51))
+        bot.fetch_rest_book = Mock(return_value=(
+            [(.50, 60)], [(.501, 80)], int(time.time()*1000)))
         bot.info = Mock(user_fills_by_time=Mock(return_value=[
             {'coin':'#101', 'oid':7, 'tid':1, 'time':1000, 'sz':'41', 'side':'B'}]))
         bot.safety.metadata['started'] = 1
@@ -194,6 +195,26 @@ class ManualCloseTests(unittest.TestCase):
         # Extra manually acquired shares are never included in the market sell.
         bot._cleanup_close('#101', 60)
         self.assertEqual(bot._submit_order.call_args.kwargs['sz'], 41)
+
+    def test_outcome_close_refuses_dallas_gap_stale_or_thin_book(self):
+        fresh = int(time.time()*1000)
+        for book in (([(.05181, 90)], [(.4508, 90)], fresh),
+                     ([(.50, 90)], [(.501, 90)], fresh-10000),
+                     ([(.50, 20), (.45, 100)], [(.501, 90)], fresh)):
+            with self.subTest(book=book):
+                bot = make_bot()
+                bot.safety = self.latch()
+                bot.info = Mock()
+                bot.fetch_rest_book = Mock(return_value=book)
+                bot._submit_order = Mock()
+                with patch('zeus.outcome_stop.attributable_inventory', return_value=88):
+                    with self.assertRaisesRegex(RuntimeError, 'IOC Outcome bloqué'):
+                        bot._cleanup_close('#101', 88)
+                    self.assertIn('reprise en sortie maker', bot.safety.metadata['manual_ioc_blocked'])
+                    bot.fetch_rest_book.return_value = ([(.50, 90)], [(.501, 90)], fresh)
+                    with self.assertRaisesRegex(RuntimeError, 'IOC Outcome bloqué'):
+                        bot._cleanup_close('#101', 88)
+                bot._submit_order.assert_not_called()
 
     def test_marker_authority_is_exact_session_and_market(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -412,6 +433,22 @@ class StopSupervisorTests(unittest.TestCase):
             sup.records = lambda: [(journal, read_json(journal))]
             sup._auto_recover()
             sup._resume.assert_called_once_with('s1', exit_only=True, manual_taker=True)
+
+    def test_manual_ioc_block_resumes_only_maker_even_with_original_stop_marker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sup = self.setup_supervisor(folder)
+            sup._recovery = {}
+            journal = Path(folder)/'journal.json'
+            stop = Path(folder)/'stop'
+            atomic_json(journal, dict(session_id='s1', symbols=['#101'], account='wallet',
+                                      cleanup_confirmed=False, stop_file=str(stop),
+                                      exposure_started=True, started=10,
+                                      manual_taker_close_requested=True,
+                                      manual_ioc_blocked='IOC Outcome bloqué : écart du carnet'))
+            atomic_json(stop, dict(mode='cancel_and_market', session_id='s1', market='#101'))
+            sup.records = lambda: [(journal, read_json(journal))]
+            sup._auto_recover()
+            sup._resume.assert_called_once_with('s1', exit_only=True)
 
     def test_auto_recovery_never_restarts_after_plain_or_foreign_stop(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -119,26 +119,35 @@ def flow_metrics(trades, now):
             "sell_tokens_5m": sum(q for _, _, q, s in values if s == "A")}
 
 
-def before_event(row, now):
-    """Exclude started/expiring events; combine child and question metadata."""
-    if blocked_outcome(row):
-        return False
-    fields = {}
+EVENT_ENTRY_BUFFER_SEC = 3 * 3600
+
+
+def event_entry_cutoff(row):
+    """Return the entry cutoff in UTC, or zero for an invalid event schedule."""
+    deadlines = []
+    has_scheduled_start = False
+    date_fields = {"scheduledStart", "expiry", "time", "dateTime", "resolutionDeadline"}
     for description in (row.get("question_description", ""), row.get("description", "")):
-        for item in description.split("|"):
-            if ":" in item:
-                key, value = item.split(":", 1)
-                fields[key] = value
-    for key in ("scheduledStart", "expiry", "time", "dateTime", "resolutionDeadline"):
-        if key in fields:
+        for item in (description or "").split("|"):
+            key, _, value = item.partition(":")
+            if key not in date_fields:
+                continue
             try:
-                deadline = datetime.strptime(fields[key], "%Y%m%d-%H%M").replace(tzinfo=timezone.utc).timestamp()
+                date = datetime.strptime(value, "%Y%m%d-%H%M").replace(tzinfo=timezone.utc)
             except ValueError:
-                return False
-            if deadline-now < 1800:
-                return False
+                return 0
+            deadlines.append(date.timestamp())
+            has_scheduled_start = has_scheduled_start or key == "scheduledStart"
     # Sports children without their parent event schedule cannot be screened.
-    return row.get("category") != "sports" or "scheduledStart" in fields
+    if row.get("category") == "sports" and not has_scheduled_start:
+        return 0
+    return min(deadlines) - EVENT_ENTRY_BUFFER_SEC if deadlines else None
+
+
+def before_event(row, now):
+    """Exclude blocked markets and new exposure near an event."""
+    cutoff = event_entry_cutoff(row)
+    return not blocked_outcome(row) and (cutoff is None or now < cutoff)
 
 
 class OutcomeFlowScanner:

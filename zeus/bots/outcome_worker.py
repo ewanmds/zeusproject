@@ -56,6 +56,7 @@ def build_config(public, safety_file, stop_file=None, funds_root=None):
         two_sided=public.get("two_sided", False),
         full_size_quotes=public.get("full_size_quotes", public.get("selection_mode") == "auto"),
         outcome_policy=public.get("outcome_policy", "legacy"),
+        outcome_entry_cutoff=public.get("outcome_entry_cutoff"),
         auto_group_id=public.get("auto_group_id", ""),
         session_expires_at=public.get('session_expires_at'), target_volume_usd=public.get('target_volume_usd'),
         session_volume_carry=public.get('session_volume_carry', 0),

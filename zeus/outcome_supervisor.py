@@ -253,6 +253,8 @@ class OutcomeSupervisor:
                 # The explicit taker grant is durable in the journal even when
                 # a repeated crash leaves no marker on the successor runtime.
                 manual_taker = manual_taker or bool(meta.get('manual_taker_close_requested'))
+                if meta.get('manual_ioc_blocked'):
+                    manual_taker = False
                 drain_file = stop_file.with_name("drain.json")
                 drain = read_json(drain_file) if drain_file.exists() else {}
                 drain = drain if isinstance(drain, dict) else {}
@@ -266,7 +268,7 @@ class OutcomeSupervisor:
                 rotation = (reason_l.startswith("low executed")
                             and not (terminal_drain or manual_taker or stop_file.exists()))
                 resume_exit = bool((meta.get("config") or {}).get("resume_exit"))
-                if rotation or resume_exit or manual_taker or manual or risk_exit:
+                if rotation or resume_exit or manual_taker or manual or risk_exit or meta.get('manual_ioc_blocked'):
                     exit_only = True
                 else:
                     exit_only = bool(meta.get("exit_requested")) or bool(drain)
@@ -574,10 +576,14 @@ class OutcomeSupervisor:
         resolved = outcomes.resolve_market(market)
         if resolved is None:
             raise ValueError("This Outcome side is unavailable")
-        from zeus.outcome_flow import blocked_outcome
+        from zeus.outcome_flow import blocked_outcome, event_entry_cutoff
         if blocked_outcome(resolved):
             raise ValueError("Fed interest-rate markets are excluded")
         public = request.model_dump()
+        cutoff = event_entry_cutoff(resolved)
+        if cutoff is not None and cutoff <= time.time() and not request.resume_exit:
+            raise ValueError("Fenêtre Outcome fermée : match ou échéance dans moins de 3 h, en cours, ou horaire invalide")
+        public["outcome_entry_cutoff"] = cutoff
         public["outcome_policy"] = policy
         if selection and policy == "shadow":
             public["shadow_market"] = proposed[0]["market"]
@@ -1104,7 +1110,8 @@ class OutcomeSupervisor:
                 if not successor:
                     if (proc is not None and proc.poll() is None) or self._orphan_alive(info):
                         return  # its monitor observes the durable request
-                    successor = self._resume(sid, exit_only=True, manual_taker=True)['session_id']
+                    successor = self._resume(sid, exit_only=True,
+                                             manual_taker=not latest.get('manual_ioc_blocked'))['session_id']
             # The exit-only successor inherits every owned OID/CLOID.
             # Delegate confirmation only for this exact account/market.
             deadline = time.monotonic()+30
@@ -1217,6 +1224,8 @@ class OutcomeSupervisor:
                 raise ValueError('Manual taker recovery must be exit-only')
             seed['manual_taker_close_requested'] = True
             seed['stop_reason'] = 'Manual stop: cancel and market close'
+        elif exit_only and old.get('manual_ioc_blocked'):
+            seed['stop_reason'] = old['manual_ioc_blocked']
         result = self.start(WorldcupStartRequest(**values), seed=seed, **(
             {"rotation_group": residual_group} if residual_group else {}))
         # Keep an audit link without ever claiming the old session is verified.

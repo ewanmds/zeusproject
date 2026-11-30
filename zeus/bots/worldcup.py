@@ -311,6 +311,7 @@ class BotConfig:
     two_sided: bool = False
     full_size_quotes: bool = False
     outcome_policy: str = "legacy"
+    outcome_entry_cutoff: Optional[float] = None
     auto_group_id: str = ""
     session_expires_at: Optional[float] = None
     target_volume_usd: Optional[float] = None
@@ -659,6 +660,11 @@ class HyperliquidSpreadBot:
 
     def _before_exchange_send(self, name, args, kwargs):
         self.safety.assert_allowed_action(name, args, kwargs)
+        cutoff = self.cfg.outcome_entry_cutoff
+        if self.cfg.worldcup and cutoff is not None and time.time() >= cutoff:
+            orders = args[0] if name == "bulk_orders" and args else (kwargs,)
+            if name in {"order", "bulk_orders"} and any(order.get("is_buy") for order in orders):
+                raise SubmissionSkipped("Market schedule cutoff: new bids are disabled")
         if name == "order" and getattr(getattr(self.safety, "local", None), "rotation_close", False):
             if not self.cfg.rotation_taker_enabled or not self._rotation_taker_intent():
                 raise SubmissionSkipped("Automatic rotation exit superseded")
@@ -1161,18 +1167,38 @@ class HyperliquidSpreadBot:
                 raise SubmissionSkipped('Manual Outcome close requires owned long inventory')
             from zeus.outcome_stop import attributable_inventory
             metadata = self.safety.metadata
+            if metadata.get('manual_ioc_blocked'):
+                raise RuntimeError(metadata['manual_ioc_blocked'])
             attributable = attributable_inventory(self.info, self.cfg.account_address, symbol,
                 self.safety.owned, metadata.get('attribution_started') or metadata.get('started'))
             if attributable <= 0 or position+1e-9 < attributable:
                 raise RuntimeError('Outcome balance does not match attributable session inventory')
-            bid, ask = self.fetch_rest_bbo(symbol)
-            if bid <= 0 or ask < bid:
-                raise RuntimeError('Cannot market-close: no fresh Outcome book')
             quantity = float(math.floor(min(position, attributable)))
             if quantity < 1:
                 raise RuntimeError('Residual Outcome dust: manual reconciliation required')
-            slip = max(0, self.cfg.inventory_exit_slippage_bps)/10000
-            px = round_outcome_sell_px(bid*(1-slip))
+            bids, asks, stamp = self.fetch_rest_book(symbol)
+            reason = None
+            px = 0.0
+            if not bids or not asks or not -1 <= time.time()-stamp/1000 <= 2.0:
+                reason = "carnet Outcome indisponible ou périmé"
+            else:
+                bid, ask = bids[0][0], asks[0][0]
+                slip = self.cfg.inventory_exit_slippage_bps / 10_000.0
+                st = self.states.get(symbol)
+                entry = st.avg_entry_px if st and st.avg_entry_px else 0.0
+                entry_floor = entry * (1 - self.cfg.inventory_stop_bps / 10_000.0)
+                px = round_outcome_buy_px(max(ask * (1-slip), entry_floor))
+                if not 0 < px <= bid < ask < 1:
+                    reason = "écart du carnet ou perte par rapport à l'entrée trop élevé"
+                elif quantity * px < EXCHANGE_MIN_ORDER_USD:
+                    reason = "vente sous le minimum de 10 USDC"
+                elif sum(size for price, size in bids[:6] if price >= px) < quantity:
+                    reason = "profondeur insuffisante au prix protégé"
+            if reason:
+                detail = "IOC Outcome bloqué : " + reason + " · reprise en sortie maker"
+                metadata['manual_ioc_blocked'] = detail
+                self.safety.publish()
+                raise RuntimeError(detail)
             return self._submit_order(name=symbol, is_buy=False, sz=quantity, limit_px=px,
                                       order_type={'limit': {'tif': 'Ioc'}}, reduce_only=False)
         if self.rotation_requested() and not (self.cfg.stop_file and os.path.exists(self.cfg.stop_file)):
@@ -2367,6 +2393,7 @@ class HyperliquidSpreadBot:
     def _session_target_reason(self):
         from zeus.session_targets import finish_reason
         return finish_reason({'session_expires_at': self.cfg.session_expires_at,
+                                'outcome_entry_cutoff': self.cfg.outcome_entry_cutoff,
                                 'target_volume_usd': self.cfg.target_volume_usd,
                                 'session_volume_carry': self.cfg.session_volume_carry}, self.stats.volume_usd, time.time())
 
