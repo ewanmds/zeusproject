@@ -66,6 +66,7 @@ def build_config(public, safety_file, stop_file=None, funds_root=None):
         inventory_stop_bps=min(500.0, max(50.0, float(public.get("inventory_stop_bps") or 200))),
         inventory_drain_timeout_sec=min(600.0, max(15.0, float(public.get("inventory_drain_timeout_sec") or 90))),
         inventory_exit_slippage_bps=min(200.0, max(20.0, float(public.get("inventory_exit_slippage_bps") or 50))),
+        rotation_taker_enabled=os.getenv("OUTCOME_ROTATION_TAKER_ENABLED", "").strip() == "1",
         rotation_taker_after_sec=bounded("rotation_taker_after_sec", "OUTCOME_ROTATION_TAKER_AFTER_SEC", 12.0, 3.0, 120.0),
         rotation_taker_max_spread_bps=bounded("rotation_taker_max_spread_bps", "OUTCOME_ROTATION_TAKER_MAX_SPREAD_BPS", 0.3, 0.1, 100.0),
         rotation_taker_slippage_bps=bounded("rotation_taker_slippage_bps", "OUTCOME_ROTATION_TAKER_SLIPPAGE_BPS", 0.0, 0.0, 50.0),

@@ -26,6 +26,7 @@ class RotationTakerExitTests(unittest.TestCase):
             "status": "ok", "response": {"data": {"statuses": [
                 {"filled": {"totalSz": "40.0", "avgPx": "0.5", "oid": 99}}]}}})
         self.bot = make_bot()
+        self.bot.cfg.rotation_taker_enabled = True
         self.bot.cfg.rotation_file = str(self.drain)
         self.bot.running = True
         self.bot.safety = SafetyLatch(strict_maker_spot=True)
@@ -51,6 +52,17 @@ class RotationTakerExitTests(unittest.TestCase):
         st = self.state(drain_age=5.0)
         self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
         self.exchange.order.assert_not_called()
+
+    def test_maker_only_rotation_retains_the_ask_and_low_fill_intent(self):
+        self.bot.cfg.rotation_taker_enabled = False
+        st = self.state()
+        st.ask_oid = 7
+        self.bot.cancel_all = Mock()
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.bot.cancel_all.assert_not_called()
+        self.exchange.order.assert_not_called()
+        self.assertEqual(st.ask_oid, 7)
+        self.assertTrue(self.bot._rotation_taker_intent())
 
     def test_wide_spread_never_crosses(self):
         st = self.state(bid=.50, ask=.52, drain_age=20.0)
@@ -192,6 +204,13 @@ class RotationTakerSafetyGateTests(unittest.TestCase):
 
 
 class RotationTakerConfigTests(unittest.TestCase):
+    def test_rotation_taker_requires_operator_opt_in(self):
+        config = {"market": "#101", "order_size_usd": 15, "max_position_usd": 200}
+        with patch.dict(os.environ, {"OUTCOME_ROTATION_TAKER_ENABLED": ""}):
+            self.assertFalse(build_config(config, None).rotation_taker_enabled)
+        with patch.dict(os.environ, {"OUTCOME_ROTATION_TAKER_ENABLED": "1"}):
+            self.assertTrue(build_config(config, None).rotation_taker_enabled)
+
     def test_defaults_and_bounded_overrides(self):
         cfg = build_config({"market": "#101", "order_size_usd": 15,
                             "max_position_usd": 200}, None)

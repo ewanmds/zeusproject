@@ -329,6 +329,7 @@ class BotConfig:
     # A low-fill Auto rotation may cross the spread once the passive drain
     # has had a fair chance and the book is tight. The default is one displayed
     # tick (0.003% at typical outcome prices); wider books stay maker-only.
+    rotation_taker_enabled: bool = False
     rotation_taker_after_sec: float = 12.0
     rotation_taker_max_spread_bps: float = 0.3
     rotation_taker_slippage_bps: float = 0.0
@@ -659,7 +660,7 @@ class HyperliquidSpreadBot:
     def _before_exchange_send(self, name, args, kwargs):
         self.safety.assert_allowed_action(name, args, kwargs)
         if name == "order" and getattr(getattr(self.safety, "local", None), "rotation_close", False):
-            if not self._rotation_taker_intent():
+            if not self.cfg.rotation_taker_enabled or not self._rotation_taker_intent():
                 raise SubmissionSkipped("Automatic rotation exit superseded")
         context = getattr(getattr(self, '_quote_cancel_local', None), 'context', None)
         if name != 'bulk_cancel' or context is None:
@@ -812,10 +813,7 @@ class HyperliquidSpreadBot:
         return False
 
     def _rotation_taker_intent(self) -> Dict[str, Any]:
-        """Only an automatic low-fill rotation may use the taker assist.
-
-        Manual Stops, risk exits and session targets keep the maker-only path.
-        """
+        """Recognize an automatic low-fill drain for maker handling and IOC eligibility."""
         if not self.cfg.worldcup or not self.cfg.rotation_file:
             return {}
         try:
@@ -858,7 +856,8 @@ class HyperliquidSpreadBot:
         the inventory at the bid. The limit price never goes below that bound,
         so a thin book can only fill what is actually available.
         """
-        if (not self.cfg.worldcup or not self.cfg.live or not self.running
+        if (not self.cfg.rotation_taker_enabled or not self.cfg.worldcup
+                or not self.cfg.live or not self.running
                 or self.safety.stopped.is_set() or self.safety.phase != "running"):
             return False
         if not self._rotation_taker_intent():
@@ -1594,7 +1593,7 @@ class HyperliquidSpreadBot:
             return
         self.last_rest_sweep_ts = now
         draining = self.cfg.worldcup and self.rotation_requested()
-        auto_drain = draining and self._rotation_taker_intent()
+        taker_drain = self.cfg.rotation_taker_enabled and draining and self._rotation_taker_intent()
         with self.lock:
             candidates = []
             for symbol, st in self.states.items():
@@ -1605,7 +1604,7 @@ class HyperliquidSpreadBot:
                         st.position * st.ask < EXCHANGE_MIN_ORDER_USD
                         or self._residual_ask_covers_position(st)):
                     should_refresh = should_refresh or not self._residual_book_fresh(st)
-                if (auto_drain and st.position >= 1
+                if (taker_drain and st.position >= 1
                         and st.spread_bps <= self.cfg.rotation_taker_max_spread_bps):
                     # The maker tolerates quiet WS books. A rotation IOC also
                     # needs fresh depth from the very same snapshot as its bid.
@@ -3339,6 +3338,7 @@ class HyperliquidSpreadBot:
                 "blocked_reason": blocked_reason,
                 "first_opening_wait": opening_wait,
                 "outcome_policy": self.cfg.outcome_policy,
+                "rotation_taker_enabled": self.cfg.rotation_taker_enabled,
                 "adaptive_book_at": active_state.book_depth_ts if active_state else 0,
                 "adaptive_shadow": getattr(active_state, "adaptive_shadow", None),
                 "quotes": quotes,
@@ -3394,10 +3394,11 @@ class HyperliquidSpreadBot:
             if intent and st.ask_oid and st.ask_oid == grace.get("oid") and remaining > 0:
                 return "Draining inventory", f"Reliquat : vente maker conservée ({math.ceil(remaining)} s)"
             if st.ask_oid:
-                if intent and st.spread_bps > self.cfg.rotation_taker_max_spread_bps:
+                taker_enabled = intent and self.cfg.rotation_taker_enabled
+                if taker_enabled and st.spread_bps > self.cfg.rotation_taker_max_spread_bps:
                     return ("Draining inventory", "Vente maker en attente · spread "
                             f"{st.spread_bps:.2f} pb, seuil IOC {self.cfg.rotation_taker_max_spread_bps:g} pb")
-                if intent and st.last_action.startswith(("rotation taker: awaiting", "rotation maker: bid depth")):
+                if taker_enabled and st.last_action.startswith(("rotation taker: awaiting", "rotation maker: bid depth")):
                     return "Draining inventory", "Vente maker en attente · vérification du carnet pour l’IOC"
                 return "Draining inventory", "Vente maker en attente d’exécution"
             reason = getattr(self, "exit_reason", "") or intent.get("reason") or "Maker exit requested"
