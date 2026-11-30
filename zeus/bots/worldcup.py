@@ -237,6 +237,7 @@ EXCHANGE_MIN_ORDER_USD = 10.0
 OUTCOME_MAX_PRICE = 0.99999
 UNSELLABLE_TOKENS_WITHOUT_MARK = 10  # 10 * OUTCOME_MAX_PRICE < $10
 RESIDUAL_ASK_GRACE_SEC = 90.0
+RESIDUAL_ASK_TOUCH_GRACE_SEC = 300.0
 OUTCOME_WS_BOOK_MAX_AGE_SEC = 3.0
 OUTCOME_FAST_REPRICE_GAP_BPS = 5.0
 
@@ -692,6 +693,10 @@ class HyperliquidSpreadBot:
             if reason == "residual below maker minimum":
                 if not self._residual_book_fresh(st) or self.residual_dust(st) is None:
                     raise SubmissionSkipped("Residual can be sold or its price is unknown")
+                if (self._rotation_taker_intent() and self._residual_ask_covers_position(st)
+                        and st.quoted_ask > st.bid):
+                    if time.time() < self._residual_ask_touch_deadline(st, self._residual_ask_deadline(st)):
+                        raise SubmissionSkipped("Residual ask still has protected queue time")
                 return
             if self.risk_block_reason(st, closing_inventory=not buy):
                 return  # A new risk/stop condition must still pull the quote.
@@ -2461,6 +2466,11 @@ class HyperliquidSpreadBot:
             raise RuntimeError("Residual ask grace journal unavailable")
         return deadline
 
+    def _residual_ask_touch_deadline(self, st: MarketState, deadline: float) -> float:
+        if deadline and st.quoted_ask <= self.maker_quote_px(st, False) + 1e-12:
+            return deadline + RESIDUAL_ASK_TOUCH_GRACE_SEC - RESIDUAL_ASK_GRACE_SEC
+        return deadline
+
     def _suppress_dust(self, rows):
         """Publish independently observed, attributed residuals with no open orders."""
         clean, residual = [], {}
@@ -2513,6 +2523,13 @@ class HyperliquidSpreadBot:
             available, self._standard_ask_size(ask))
         if 0 < sell_qty < available and (available - sell_qty) * ask < EXCHANGE_MIN_ORDER_USD:
             sell_qty = available
+        # If a small bid remainder can fill after this ask, keep a sellable
+        # lot of existing inventory instead of leaving those buy fills alone.
+        bid_remainder = st.bid_quantity * st.quoted_bid
+        small_bid = min(2 * EXCHANGE_MIN_ORDER_USD, self.cfg.min_order_usd - st.quoted_bid)
+        if not draining and st.bid_oid and 0 < bid_remainder < small_bid:
+            minimum_lot = math.ceil(EXCHANGE_MIN_ORDER_USD / ask)
+            sell_qty = min(sell_qty, max(0, available - minimum_lot))
         # A new sell below the venue minimum is rejected. Keep an already
         # accepted partial ask (it can fill in a larger sweep), but never send
         # a fresh impossible order: that only creates a reject/recover loop.
@@ -2666,7 +2683,7 @@ class HyperliquidSpreadBot:
         preserve_exit_queue = rotation_drain or str(getattr(self, "exit_reason", "")).lower().startswith("low executed")
         if exit_requested and st.ask_oid:
             if rotation_drain and self._residual_ask_covers_position(st) and st.quoted_ask > st.bid:
-                deadline = self._residual_ask_deadline(st)
+                deadline = self._residual_ask_touch_deadline(st, self._residual_ask_deadline(st))
                 if time.time() < deadline:
                     st.last_action = "Reliquat : vente maker conservée"
                     return
@@ -3445,7 +3462,8 @@ class HyperliquidSpreadBot:
         if self.rotation_requested():
             intent = self._rotation_taker_intent()
             grace = getattr(self.safety, "metadata", {}).get("residual_ask_grace") or {}
-            remaining = float(grace.get("until", 0)) - time.time()
+            deadline = self._residual_ask_touch_deadline(st, float(grace.get("until", 0)))
+            remaining = deadline - time.time()
             if st.reconcile_required:
                 return "Draining inventory", "Vérification du solde et des ordres"
             if not self._book_fresh(st):

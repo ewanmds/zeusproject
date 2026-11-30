@@ -53,6 +53,22 @@ class DustAndPartialBidTests(unittest.TestCase):
         held.available_position = 65
         self.assertEqual(bot.bilateral_requests(held)[False]['sz'], 65)
 
+    def test_small_working_bid_keeps_one_sellable_lot_in_inventory(self):
+        bot = make_bot(order_size_usd=60, max_position_usd=120)
+        st = self.state(72, .85988, .85995)
+        st.bid_oid, st.bid_quantity, st.quoted_bid = 42, 14, .85988
+        normal = bot.bilateral_requests(st)
+        self.assertEqual(normal[False]['sz'], 60)
+        self.assertGreaterEqual((st.position - normal[False]['sz'])*st.ask, EXCHANGE_MIN_ORDER_USD)
+        st.position = st.available_position = 12
+        self.assertNotIn(False, bot.bilateral_requests(st))
+        st.position = st.available_position = 23  # 11 further buys, three still resting
+        st.bid_quantity = 3
+        bot.rotation_requested = lambda: True
+        drain = bot.bilateral_requests(st)
+        self.assertNotIn(True, drain)
+        self.assertEqual(drain[False]['sz'], 23)
+
     def test_expanded_ask_cannot_sell_tokens_from_outside_the_session(self):
         bot = self.draining_bot(None)
         bot.cfg.order_usd = 30
@@ -134,7 +150,7 @@ class DustAndPartialBidTests(unittest.TestCase):
                 self.assertIsNone(second._prepare_spot_request(st, {'is_buy': True}))
             second.sync_account.assert_called_once_with(force=True)
 
-    def test_accepted_partial_ask_keeps_90_second_grace_across_resume(self):
+    def test_accepted_partial_ask_keeps_touch_priority_across_resume(self):
         with tempfile.TemporaryDirectory() as folder:
             drain = Path(folder) / 'drain.json'
             atomic_json(drain, {'reason': 'low executed $/min'})
@@ -162,7 +178,27 @@ class DustAndPartialBidTests(unittest.TestCase):
             with patch('zeus.bots.worldcup.time.time', return_value=started + 202):
                 st.update_bbo(.74, .75)
                 child.place_bilateral(st)
+            child.cancel_bilateral_side.assert_not_called()
+            with patch('zeus.bots.worldcup.time.time', return_value=started + 301):
+                st.update_bbo(.74, .75)
+                child.place_bilateral(st)
             child.cancel_bilateral_side.assert_called_once_with(st, False, 'residual below maker minimum')
+
+    def test_off_touch_partial_ask_can_be_released_after_original_grace(self):
+        with tempfile.TemporaryDirectory() as folder:
+            drain = Path(folder) / 'drain.json'
+            atomic_json(drain, {'reason': 'low executed $/min'})
+            bot = self.draining_bot(drain)
+            st = self.state(5, .8199, .8200)
+            st.ask_oid, st.ask_quantity, st.quoted_ask = 42, 5, .82031
+            started = st.last_book_ts
+            with patch('zeus.bots.worldcup.time.time', return_value=started):
+                bot.place_bilateral(st)
+            bot.cancel_bilateral_side.assert_not_called()
+            with patch('zeus.bots.worldcup.time.time', return_value=started + 91):
+                st.update_bbo(.8199, .8200)
+                bot.place_bilateral(st)
+            bot.cancel_bilateral_side.assert_called_once_with(st, False, 'residual below maker minimum')
 
     @staticmethod
     def draining_bot(drain):
