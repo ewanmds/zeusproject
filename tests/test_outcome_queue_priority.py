@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from test_outcome_maker_exit import make_bot
 from zeus.bots.worldcup import MarketSpec, MarketState
-from zeus.safety import SafetyLatch
+from zeus.safety import SafetyLatch, SubmissionSkipped
 from zeus.signing import SigningCoordinator
 
 
@@ -69,6 +69,48 @@ class QueuePriorityTests(unittest.TestCase):
         self.assertEqual(st.ask_oid, 123)
         self.assertEqual(st.pending_reprices, {})
         raw.bulk_cancel.assert_not_called()
+
+    def test_schalke_ask_far_from_touch_reprices_without_opening_hold(self):
+        bot, st, raw, _ = self.fixture()
+        st.position, st.available_position, st.ask_quantity = 14, 0, 14
+        st.quoted_ask, st.ask_order_ts = .80651, time.time()
+        st.update_bbo(.80491, .80492)
+        bot.place_bilateral(st)
+        raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
+        self.assertAlmostEqual(st.last_cancel['target_price'], .80492)
+
+    def test_new_maker_order_uses_touch_after_signing_wait(self):
+        bot, st, raw, _ = self.fixture()
+        st.update_bbo(.80491, .80651)
+        stale_order = dict(name='#101', is_buy=False, sz=14, limit_px=.80651,
+                           order_type={'limit': {'tif': 'Alo'}}, reduce_only=False)
+        with tempfile.TemporaryDirectory() as root:
+            signer = SigningCoordinator(root, 'offline-test-wallet')
+            @contextmanager
+            def changed_book():
+                st.update_bbo(.80491, .80492)
+                yield
+            raw.order.return_value = {'status': 'ok', 'response': {'data': {'statuses': [{'resting': {'oid': 124}}]}}}
+            exchange = bot.safety.wrap(signer.wrap(bot._queue_checked_exchange(raw)))
+            with patch.object(signer, 'transaction', side_effect=changed_book):
+                with self.assertRaises(SubmissionSkipped):
+                    exchange.order(**stale_order)
+                self.assertFalse(bot.safety.pending_cloids)
+                raw.order.assert_not_called()
+                exchange.order(**{**stale_order, 'limit_px': .80492})
+        raw.order.assert_called_once()
+
+    def test_one_sided_bbo_invalidates_previous_touch_until_new_book(self):
+        bot, st, raw, _ = self.fixture()
+        st.book_bids, st.book_asks = [(.69869, 10)], [(.69879, 10)]
+        stamp = int(st.last_book_ts * 1000) + 1
+        bot.on_bbo({'coin': '#101', 'time': stamp, 'bbo': [{'px': '.69869'}, None]})
+        self.assertFalse(st.has_bbo)
+        self.assertFalse(st.book_asks)
+        self.assertFalse(st.update_bbo(.69869, .69879, stamp-1))
+        bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        raw.order.assert_not_called()
 
     def test_sustained_price_change_reprices_once_after_confirmation(self):
         # Exercise Linux-like submillisecond clock steps on every platform.

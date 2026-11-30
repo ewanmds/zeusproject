@@ -237,6 +237,8 @@ EXCHANGE_MIN_ORDER_USD = 10.0
 OUTCOME_MAX_PRICE = 0.99999
 UNSELLABLE_TOKENS_WITHOUT_MARK = 10  # 10 * OUTCOME_MAX_PRICE < $10
 RESIDUAL_ASK_GRACE_SEC = 90.0
+OUTCOME_WS_BOOK_MAX_AGE_SEC = 3.0
+OUTCOME_FAST_REPRICE_GAP_BPS = 5.0
 
 
 def round_px_wire(px: float) -> float:
@@ -425,6 +427,7 @@ class MarketState:
         if not all(math.isfinite(value) for value in (bid, ask)) or bid <= 0 or ask < bid:
             self.bid = self.ask = self.mid = 0.0
             self.spread_bps = math.inf
+            self.book_bids, self.book_asks, self.book_depth_ts = [], [], 0.0
             self.last_book_ts = stamp
             self.book_received_at = time.time()
             return False
@@ -668,6 +671,14 @@ class HyperliquidSpreadBot:
         if name == "order" and getattr(getattr(self.safety, "local", None), "rotation_close", False):
             if not self.cfg.rotation_taker_enabled or not self._rotation_taker_intent():
                 raise SubmissionSkipped("Automatic rotation exit superseded")
+        if self.cfg.worldcup and name == "order" and kwargs.get("order_type", {}).get("limit", {}).get("tif") == "Alo":
+            with self.lock:
+                st = self.states.get(kwargs.get("name") or kwargs.get("coin"))
+                buy = kwargs["is_buy"]
+                if (st is None or self.risk_block_reason(st, closing_inventory=not buy)
+                        or st.ask <= st.bid
+                        or abs(kwargs["limit_px"] - self.maker_quote_px(st, buy)) > 1e-12):
+                    raise SubmissionSkipped("Outcome book or maker price changed before sending")
         context = getattr(getattr(self, '_quote_cancel_local', None), 'context', None)
         if name != 'bulk_cancel' or context is None:
             return
@@ -693,11 +704,21 @@ class HyperliquidSpreadBot:
                 st.pending_reprices.pop(side, None)
                 raise SubmissionSkipped('Queue preserved: resting quote already at target')
             if request and target is not None and abs(float(request['limit_px'])-target) > 1e-12:
-                st.pending_reprices.pop(side, None)
-                raise SubmissionSkipped('Target changed during signing wait; re-evaluate')
+                quoted = getattr(st, 'quoted_' + side)
+                latest = float(request['limit_px'])
+                if not (self.cfg.worldcup and self.cfg.outcome_policy == 'legacy'
+                        and self._far_from_touch(quoted, target, buy)
+                        and self._far_from_touch(quoted, latest, buy)):
+                    st.pending_reprices.pop(side, None)
+                    raise SubmissionSkipped('Target changed during signing wait; re-evaluate')
             if (self.cfg.outcome_policy == "adaptive" and not self.rotation_requested()
                     and request and not self._adaptive_quote_gains(st, buy, request)):
                 raise SubmissionSkipped("Queue preserved: replacement gain no longer confirmed")
+
+    @staticmethod
+    def _far_from_touch(quoted, target, buy):
+        gap = target-quoted if buy else quoted-target
+        return gap * 10_000 >= target * OUTCOME_FAST_REPRICE_GAP_BPS
 
     @staticmethod
     def patch_outcome_assets(info: Info, outcome_meta: Dict[str, Any]) -> None:
@@ -1525,11 +1546,11 @@ class HyperliquidSpreadBot:
             payload = data.get("data", data)
             symbol = str(payload.get("coin", ""))
             bbo = payload.get("bbo", [])
-            if len(bbo) != 2 or bbo[0] is None or bbo[1] is None:
+            if len(bbo) != 2:
                 return
-            bid = safe_float(bbo[0].get("px"))
-            ask = safe_float(bbo[1].get("px"))
-            if bid <= 0 or ask <= 0:
+            bid = safe_float((bbo[0] or {}).get("px"))
+            ask = safe_float((bbo[1] or {}).get("px"))
+            if not self.cfg.worldcup and (bid <= 0 or ask <= 0):
                 return
             with self.lock:
                 for local_symbol, st in self.states.items():
@@ -1546,11 +1567,11 @@ class HyperliquidSpreadBot:
             payload = data.get("data", data)
             symbol = str(payload.get("coin", ""))
             levels = payload.get("levels", [])
-            if len(levels) < 2 or not levels[0] or not levels[1]:
+            if len(levels) < 2:
                 return
-            bid = safe_float(levels[0][0].get("px"))
-            ask = safe_float(levels[1][0].get("px"))
-            if bid <= 0 or ask <= 0:
+            bid = safe_float(levels[0][0].get("px")) if levels[0] else 0.0
+            ask = safe_float(levels[1][0].get("px")) if levels[1] else 0.0
+            if not self.cfg.worldcup and (bid <= 0 or ask <= 0):
                 return
             stamp_ms = int(payload.get("time", 0) or 0)
 
@@ -2229,7 +2250,9 @@ class HyperliquidSpreadBot:
     def _book_age(self, st: MarketState) -> Tuple[float, float]:
         """(age, freshness limit): WS receipt for live books, price stamp otherwise."""
         if st.book_source in ("ws", "l2") and st.book_received_at:
-            return max(0.0, time.time() - st.book_received_at), 60.0
+            stamp = min(st.book_received_at, st.last_book_ts) if self.cfg.worldcup else st.book_received_at
+            limit = OUTCOME_WS_BOOK_MAX_AGE_SEC if self.cfg.worldcup else 60.0
+            return max(0.0, time.time() - stamp), limit
         stamp = st.last_book_ts or st.book_received_at
         return (max(0.0, time.time() - stamp) if stamp else math.inf,
                 self.cfg.stale_sec)
@@ -2708,6 +2731,9 @@ class HyperliquidSpreadBot:
                 urgent_sell = not buy and bool(exit_requested
                     or self.risk_block_reason(st, closing_inventory=False))
                 preserve_queue = (not urgent_sell or (not buy and preserve_exit_queue))
+                if (req and self.cfg.worldcup and self.cfg.outcome_policy == "legacy"
+                        and self._far_from_touch(quoted, target, buy)):
+                    preserve_queue = False
                 if (req and passive and preserve_queue
                         and time.time()-getattr(st, f"{side}_order_ts") < self.cfg.maker_opening_rest_sec):
                     continue
@@ -2780,6 +2806,12 @@ class HyperliquidSpreadBot:
                     with self.lock:
                         self.stats.orders_sent += 1
                         self._parse_order_response(st, [req], result)
+                return
+            except SubmissionSkipped as exc:
+                with self.lock:
+                    st.pending_side = ""
+                    st.pending_until = 0.0
+                    st.last_action = safe_error(exc)
                 return
             except Exception as exc:
                 st.last_error = safe_error(exc)
