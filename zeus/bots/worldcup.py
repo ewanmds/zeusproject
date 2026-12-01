@@ -736,7 +736,7 @@ class HyperliquidSpreadBot:
                         and self._far_from_touch(quoted, latest, buy)):
                     st.pending_reprices.pop(side, None)
                     raise SubmissionSkipped('Target changed during signing wait; re-evaluate')
-            if (reason == "requote" and self.cfg.auto_max_spread_bps is not None
+            if (self._auto_queue_reprice(buy, reason)
                     and not self._confirmed_auto_reprice(st, side, oid, target)):
                 raise SubmissionSkipped("Queue preserved: target lost confirmation")
             if (self.cfg.outcome_policy == "adaptive" and not self.rotation_requested()
@@ -754,10 +754,19 @@ class HyperliquidSpreadBot:
         return (pending is not None and pending[:2] == (oid, target)
                 and time.time() - pending[2] >= confirm)
 
+    def _low_fill_drain(self):
+        return bool(self._rotation_taker_intent()
+                    or str(getattr(self, "exit_reason", "")).lower().startswith("low executed"))
+
+    def _auto_queue_reprice(self, buy, reason):
+        return self.cfg.auto_max_spread_bps is not None and (
+            reason == "requote" or reason == "drain" and not buy and self._low_fill_drain())
+
     def _same_price_reopen_blocked(self, st, side, price):
         requote = st.same_price_rearm.get(side)
         return (requote is not None and abs(price - requote[0]) <= 1e-12
-                and time.time() < requote[1] and not self.rotation_requested())
+                and time.time() < requote[1]
+                and (not self.rotation_requested() or side == "ask" and self._low_fill_drain()))
 
     @staticmethod
     def patch_outcome_assets(info: Info, outcome_meta: Dict[str, Any]) -> None:
@@ -2701,7 +2710,7 @@ class HyperliquidSpreadBot:
                         setattr(st, f"{side}_quantity", 0.0)
                     st.cancel_retry_until = 0
                     fast_requote = self.cfg.auto_max_spread_bps is not None and reason == "requote"
-                    if fast_requote:
+                    if price_move and self._auto_queue_reprice(buy, reason):
                         st.same_price_rearm[side] = (quoted, st.last_cancel["at"] + self.cfg.maker_opening_rest_sec)
                     st.pending_until = time.time()+(self.cfg.maker_requote_delay_sec if fast_requote else .35)
                     if buy:
@@ -2760,7 +2769,7 @@ class HyperliquidSpreadBot:
                 return
             plan.pop(True, None)
         rotation_drain = exit_requested and bool(self._rotation_taker_intent())
-        preserve_exit_queue = rotation_drain or str(getattr(self, "exit_reason", "")).lower().startswith("low executed")
+        preserve_exit_queue = exit_requested and (rotation_drain or self._low_fill_drain())
         if exit_requested and st.ask_oid:
             if rotation_drain and self._residual_ask_covers_position(st) and st.quoted_ask > st.bid:
                 deadline = self._residual_ask_touch_deadline(st, self._residual_ask_deadline(st))
@@ -2827,7 +2836,8 @@ class HyperliquidSpreadBot:
                 # bypass this hold, as do quotes which are no longer passive.
                 urgent_sell = not buy and exit_requested
                 preserve_queue = (not urgent_sell or (not buy and preserve_exit_queue))
-                auto_reprice = self.cfg.auto_max_spread_bps is not None and not exit_requested
+                auto_reprice = self.cfg.auto_max_spread_bps is not None and (
+                    not exit_requested or not buy and preserve_exit_queue)
                 if (req and not auto_reprice and self.cfg.worldcup and self.cfg.outcome_policy == "legacy"
                         and self._far_from_touch(quoted, target, buy)):
                     preserve_queue = False

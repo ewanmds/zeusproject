@@ -463,8 +463,44 @@ class QueuePriorityTests(unittest.TestCase):
         raw.bulk_cancel.assert_not_called()
         with patch('zeus.bots.worldcup.time.time', return_value=now+.3):
             bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        with patch('zeus.bots.worldcup.time.time', return_value=now+2.1):
+            st.update_bbo(.69868, .69878)
+            bot.place_bilateral(st)
         raw.bulk_cancel.assert_called_once()
         self.assertEqual(st.last_cancel['reason'], 'drain')
+        self.assertIn('ask', st.same_price_rearm)
+
+    def test_low_fill_rotation_only_reopens_at_a_stable_price(self):
+        bot, st, raw, now = self.fixture()
+        bot.exit_reason = 'low executed $/min'
+        for elapsed, ask in ((0, .69878), (.3, .69878), (.5, .69879),
+                             (.7, .69877), (1.0, .69877), (1.1, .69879)):
+            with patch('zeus.bots.worldcup.time.time', return_value=now+elapsed):
+                st.update_bbo(.69868, ask)
+                bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        self.assertEqual(st.ask_oid, 123)
+
+    def test_low_fill_drain_waits_before_reopening_at_the_canceled_ask_price(self):
+        bot, st, raw, now = self.fixture()
+        bot.exit_reason = 'low executed $/min'
+        st.update_bbo(.69868, .69878)
+        st.pending_reprices['ask'] = (123, .69878, now-3)
+        bot.cancel_bilateral_side(st, False, 'drain', target_px=.69878)
+        st.available_position = 100
+        bot._ready_to_submit_spot = Mock(return_value=True)
+        bot._parse_order_response = Mock()
+        expires = st.same_price_rearm['ask'][1]
+        with patch('zeus.bots.worldcup.time.time', return_value=expires-1):
+            st.update_bbo(.69869, .69879)
+            bot.place_bilateral(st)
+        raw.order.assert_not_called()
+        with patch('zeus.bots.worldcup.time.time', return_value=expires-.5):
+            bot.exit_reason = 'Manual stop: maker exit'
+            bot.place_bilateral(st)
+        raw.order.assert_called_once()
+        self.assertEqual(raw.order.call_args.kwargs['limit_px'], .69879)
 
     def test_low_fill_rotation_freezes_the_ask_inside_the_configured_band(self):
         bot, st, raw, now = self.fixture()
