@@ -81,7 +81,7 @@ class DustAndPartialBidTests(unittest.TestCase):
 
     def test_dust_cap_allows_topping_up_the_current_market(self):
         bot = make_bot(order_size_usd=70, max_position_usd=120)
-        bot.dust_positions = 6
+        bot.dust_positions = 3
         bot.dust_coins = {'+101'}
         bot.dust_usd = 18.0
         bot.dust_usd_by_coin = {'+101': 3.0}
