@@ -329,12 +329,12 @@ class BotConfig:
     # A drain that finds no counterparty for minutes must not block the
     # logical session forever. After this timeout, allow a wider but still
     # bounded IOC exit; manual/risk exits remain maker-only.
-    rotation_taker_force_after_sec: float = 300.0
+    rotation_taker_force_after_sec: float = 120.0
     rotation_taker_force_max_spread_bps: float = 25.0
     rotation_taker_force_slippage_bps: float = 10.0
     account_reconcile_sec: float = 20.0
-    max_dust_positions: int = 3
-    max_dust_usd: float = 25.0
+    max_dust_positions: int = 6
+    max_dust_usd: float = 50.0
     safety_file: Optional[str] = None
     stop_file: Optional[str] = None
     funds_root: Optional[str] = None

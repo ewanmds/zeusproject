@@ -205,11 +205,11 @@ class RotationTakerConfigTests(unittest.TestCase):
         self.assertEqual(cfg.rotation_taker_after_sec, 12.0)
         self.assertEqual(cfg.rotation_taker_max_spread_bps, 0.3)
         self.assertEqual(cfg.rotation_taker_slippage_bps, 0.0)
-        self.assertEqual(cfg.rotation_taker_force_after_sec, 300.0)
+        self.assertEqual(cfg.rotation_taker_force_after_sec, 120.0)
         self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 25.0)
         self.assertEqual(cfg.rotation_taker_force_slippage_bps, 10.0)
-        self.assertEqual(cfg.max_dust_positions, 3)
-        self.assertEqual(cfg.max_dust_usd, 25.0)
+        self.assertEqual(cfg.max_dust_positions, 6)
+        self.assertEqual(cfg.max_dust_usd, 50.0)
         cfg = build_config({"market": "#101", "order_size_usd": 15,
                             "max_position_usd": 200,
                             "rotation_taker_after_sec": 1,
