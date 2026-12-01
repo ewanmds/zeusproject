@@ -686,6 +686,11 @@ class HyperliquidSpreadBot:
                         or st.ask <= st.bid
                         or abs(kwargs["limit_px"] - self.maker_quote_px(st, buy)) > 1e-12):
                     raise SubmissionSkipped("Outcome book or maker price changed before sending")
+                if self.cfg.auto_group_id and self.cfg.two_sided:
+                    if buy and st.ask_oid and self._ask_leaves_no_sellable_lot(st, st.ask_quantity):
+                        raise SubmissionSkipped("Finish the existing sale before opening another bid")
+                    if not buy and st.bid_oid and self._ask_leaves_no_sellable_lot(st, kwargs["sz"]):
+                        raise SubmissionSkipped("Reconcile the resting bid before selling the final lot")
         context = getattr(getattr(self, '_quote_cancel_local', None), 'context', None)
         if name != 'bulk_cancel' or context is None:
             return
@@ -696,6 +701,11 @@ class HyperliquidSpreadBot:
         with self.lock:
             if getattr(st, side+'_oid') != oid or st.reconcile_required:
                 raise SubmissionSkipped('Quote changed; reconcile before repricing')
+            if reason == "finish inventory":
+                if (st.ask <= st.bid or self.risk_block_reason(st, closing_inventory=True)
+                        or not self._auto_finishing_inventory(st, self.bilateral_requests(st).get(False))):
+                    raise SubmissionSkipped("Inventory changed before canceling the bid")
+                return
             if reason == "residual below maker minimum":
                 if not self._residual_book_fresh(st) or self.residual_dust(st) is None:
                     raise SubmissionSkipped("Residual can be sold or its price is unknown")
@@ -2533,6 +2543,15 @@ class HyperliquidSpreadBot:
     def _standard_ask_size(self, price):
         return max(math.ceil(EXCHANGE_MIN_ORDER_USD / price), math.floor(self.cfg.order_usd / price))
 
+    def _ask_leaves_no_sellable_lot(self, st: MarketState, sell_qty: float) -> bool:
+        return sell_qty > 0 and max(0, st.position - sell_qty) * self.maker_quote_px(
+            st, False) < EXCHANGE_MIN_ORDER_USD
+
+    def _auto_finishing_inventory(self, st: MarketState, ask) -> bool:
+        return bool(self.cfg.auto_group_id and (
+            st.ask_oid and self._ask_leaves_no_sellable_lot(st, st.ask_quantity)
+            or ask and self._ask_leaves_no_sellable_lot(st, ask["sz"])))
+
     def bilateral_requests(self, st: MarketState) -> Dict[bool, Dict[str, Any]]:
         """One funded bid and one inventory-backed ask. Existing holds count once."""
         requests_out = {}
@@ -2645,7 +2664,8 @@ class HyperliquidSpreadBot:
         try:
             price_move = target_px is not None and (reason == "requote" or reason == "drain" and not buy)
             local.context = ((st, buy, int(oid), target_px, reason)
-                             if price_move or reason == "residual below maker minimum" else None)
+                             if price_move or reason in {"residual below maker minimum", "finish inventory"}
+                             else None)
             if local.context:
                 self._before_exchange_send('bulk_cancel', ([{'coin': st.spec.symbol, 'oid': int(oid)}],), {})
             st.cancel_retry_until = time.time()+2
@@ -2676,7 +2696,7 @@ class HyperliquidSpreadBot:
                 else:
                     # Ambiguous cancel: keep the strict REST proof gate.
                     st.reconcile_required = True
-                if reason == "residual below maker minimum":
+                if reason in {"residual below maker minimum", "finish inventory"}:
                     st.reconcile_required = True
                 self._bump_account()
                 st.last_action = f"{side} cancel: {reason}"
@@ -2717,6 +2737,14 @@ class HyperliquidSpreadBot:
             st.last_action = "await account reconciliation"
             return
         plan = self.bilateral_requests(st)
+        # Keep overlapping quotes only while the ask leaves a sellable lot.
+        # Otherwise a tiny bid fill after the last sale can strand dust.
+        if self._auto_finishing_inventory(st, plan.get(False)):
+            if st.bid_oid:
+                if self.cfg.live:
+                    self.cancel_bilateral_side(st, True, "finish inventory")
+                return
+            plan.pop(True, None)
         rotation_drain = exit_requested and bool(self._rotation_taker_intent())
         preserve_exit_queue = rotation_drain or str(getattr(self, "exit_reason", "")).lower().startswith("low executed")
         if exit_requested and st.ask_oid:
@@ -3314,8 +3342,11 @@ class HyperliquidSpreadBot:
                     self._try_recovery()
                 else:
                     needs_sync = any(st.reconcile_required and time.time() >= st.pending_until for st in self.states.values())
+                    inventory_sync = any(st.reconcile_required and time.time() >= st.pending_until
+                                         and st.last_cancel.get("reason") == "finish inventory"
+                                         for st in self.states.values())
                     loop_now = time.time()
-                    if ((needs_sync and not self.account_ready())
+                    if (inventory_sync or (needs_sync and not self.account_ready())
                             or loop_now - last_sync > self.cfg.account_reconcile_sec) \
                             and loop_now >= getattr(self, 'account_retry_at', 0.0):
                         self.sync_account(force=needs_sync)

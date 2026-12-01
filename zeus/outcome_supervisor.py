@@ -204,8 +204,9 @@ class OutcomeSupervisor:
                     # it through the normal crash/recovery path instead of
                     # leaving a silent zombie for hours.
                     stop_path = Path(record["stop_file"]) if record.get("stop_file") else None
-                    stopping = bool(stop_path and stop_path.exists()) or record.get("phase") == "draining"
-                    if not stopping:
+                    # A passive drain legitimately waits for fills, but should
+                    # still publish loop liveness. A Stop owns its cleanup.
+                    if not (stop_path and stop_path.exists()):
                         stuck_since = (float(record.get("recovery_since") or 0)
                                        if record.get("phase") == "recovering" else 0.0)
                         loop_at = stats_ts = 0.0
@@ -217,11 +218,10 @@ class OutcomeSupervisor:
                         except (OSError, ValueError, TypeError):
                             pass
                         started = float(record.get("started") or 0)
+                        progress_at = loop_at or stats_ts or started
+                        timeout = 120 if loop_at else 300
                         stalled = ((stuck_since and now - stuck_since >= 300)
-                                   or (loop_at and stats_ts and now - loop_at >= 120
-                                       and now - stats_ts < 10)
-                                   or (not loop_at and stats_ts and started
-                                       and now - started >= 300 and now - stats_ts < 10))
+                                   or (progress_at and now - progress_at >= timeout))
                         if stalled and self._restart_stuck(sid, record, info, now):
                             continue
                     continue

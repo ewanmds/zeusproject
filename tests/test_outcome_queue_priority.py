@@ -117,6 +117,43 @@ class QueuePriorityTests(unittest.TestCase):
         bot.available_usdc = 20
         self.assertEqual(bot.bilateral_requests(st)[True]['limit_px'], .69880)
 
+    def test_auto_cancels_and_reconciles_bid_before_posting_last_ask(self):
+        bot, st, raw, now = self.fixture(buy=True)
+        bot.cfg.auto_group_id = "auto-test"
+        st.position = st.available_position = 60
+        bot.place_bilateral(st)
+        raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
+        self.assertTrue(st.reconcile_required)
+        with patch('zeus.bots.worldcup.time.time', return_value=now+.5):
+            bot.place_bilateral(st)
+        raw.order.assert_not_called()
+        # The account shows two tokens filled before the bid was canceled.
+        st.position = st.available_position = 62
+        st.reconcile_required = False
+        bot._ready_to_submit_spot = Mock(return_value=True)
+        bot._parse_order_response = Mock()
+        with patch('zeus.bots.worldcup.time.time', return_value=now+.6):
+            bot.place_bilateral(st)
+        self.assertFalse(raw.order.call_args.kwargs['is_buy'])
+        self.assertEqual(raw.order.call_args.kwargs['sz'], 62)
+
+    def test_auto_keeps_ask_priority_and_allows_bid_when_the_remaining_lot_is_sellable(self):
+        bot, st, raw, _ = self.fixture()
+        bot.cfg.auto_group_id = "auto-test"
+        bot.cfg.two_sided = True
+        bot._ready_to_submit_spot = Mock(return_value=True)
+        bot._parse_order_response = Mock()
+        bot.place_bilateral(st)
+        raw.order.assert_not_called()
+        raw.bulk_cancel.assert_not_called()
+        with self.assertRaises(SubmissionSkipped):
+            bot.exchange.order(name='#101', is_buy=True, sz=40, limit_px=.69869,
+                               order_type={'limit': {'tif': 'Alo'}}, reduce_only=False)
+        st.position, st.available_position = 120, 20
+        bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        self.assertTrue(raw.order.call_args.kwargs['is_buy'])
+
     def test_ask_remainder_rejoins_touch_when_new_inventory_is_sellable(self):
         bot, st, raw, _ = self.fixture()
         st.position = st.ask_quantity = 10

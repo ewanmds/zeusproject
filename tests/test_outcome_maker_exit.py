@@ -578,6 +578,30 @@ class SupervisorAutoRecoveryTests(unittest.TestCase):
             proc.terminate.assert_called_once()
             sup._resume.assert_not_called()
 
+    def test_draining_worker_recovers_only_when_its_loop_stops(self):
+        for loop_age in (1, 150):
+            with self.subTest(loop_age=loop_age), tempfile.TemporaryDirectory() as folder:
+                now = time.time()
+                stats = Path(folder) / 'stats.json'
+                stats.write_text(json.dumps({'ts': now-loop_age, 'loop_at': now-loop_age}))
+                drain = {'reason': 'low executed $/min', 'recover_auto': True, 'requested_at': now-600}
+                sup = self.supervisor(folder, {
+                    'session_id': 's1', 'exposure_started': True, 'phase': 'draining',
+                    'started': now-900, 'stats_file': str(stats)}, drain=drain)
+                proc = Mock()
+                proc.poll.return_value = None
+                sup.procs = {'s1': {'proc': proc, 'market': '#101'}}
+                sup._auto_recover()
+                if loop_age == 1:
+                    proc.terminate.assert_not_called()
+                    sup._resume.assert_not_called()
+                else:
+                    proc.terminate.assert_called_once()
+                    sup._resume.assert_not_called()
+                    proc.poll.return_value = -15
+                    sup._auto_recover()
+                    sup._resume.assert_called_once_with('s1', exit_only=True, rotation_drain=drain)
+
     def test_flat_terminal_session_is_confirmed_without_resume(self):
         with tempfile.TemporaryDirectory() as folder:
             sup = self.supervisor(
