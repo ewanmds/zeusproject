@@ -154,6 +154,37 @@ class QueuePriorityTests(unittest.TestCase):
         raw.bulk_cancel.assert_not_called()
         self.assertTrue(raw.order.call_args.kwargs['is_buy'])
 
+    def test_coventry_requote_does_not_open_a_bid_with_the_last_sale_still_reserved(self):
+        bot, st, raw, _ = self.fixture()
+        bot.cfg.auto_group_id = "auto-test"
+        bot.cfg.two_sided = True
+        st.ask_oid = None
+        st.position, st.available_position = 21, 0
+        st.update_bbo(.72754, .72755)
+        bot._ready_to_submit_spot = Mock(return_value=True)
+        bot._parse_order_response = Mock()
+        bot.place_bilateral(st)
+        raw.order.assert_not_called()
+        with self.assertRaises(SubmissionSkipped):
+            bot.exchange.order(name='#101', is_buy=True, sz=82, limit_px=.72754,
+                               order_type={'limit': {'tif': 'Alo'}}, reduce_only=False)
+        st.available_position = 21
+        bot.place_bilateral(st)
+        raw.order.assert_called_once()
+        self.assertFalse(raw.order.call_args.kwargs['is_buy'])
+        self.assertEqual(raw.order.call_args.kwargs['sz'], 21)
+        self.assertEqual(raw.order.call_args.kwargs['limit_px'], .72755)
+
+    def test_auto_keeps_live_bid_if_the_working_partial_ask_leaves_a_sellable_lot(self):
+        bot, st, raw, now = self.fixture()
+        bot.cfg.auto_group_id = "auto-test"
+        st.position, st.available_position, st.ask_quantity = 100, 20, 80
+        st.bid_oid, st.quoted_bid, st.bid_quantity, st.bid_order_ts = 456, .69869, 35, now
+        self.assertEqual(bot.bilateral_requests(st)[False]['sz'], 100)
+        bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        self.assertEqual(st.bid_oid, 456)
+
     def test_ask_remainder_rejoins_touch_when_new_inventory_is_sellable(self):
         bot, st, raw, _ = self.fixture()
         st.position = st.ask_quantity = 10

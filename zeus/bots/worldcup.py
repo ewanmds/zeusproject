@@ -687,8 +687,8 @@ class HyperliquidSpreadBot:
                         or abs(kwargs["limit_px"] - self.maker_quote_px(st, buy)) > 1e-12):
                     raise SubmissionSkipped("Outcome book or maker price changed before sending")
                 if self.cfg.auto_group_id and self.cfg.two_sided:
-                    if buy and st.ask_oid and self._ask_leaves_no_sellable_lot(st, st.ask_quantity):
-                        raise SubmissionSkipped("Finish the existing sale before opening another bid")
+                    if buy and self._auto_finishing_inventory(st, None):
+                        raise SubmissionSkipped("Final inventory sale takes priority over another bid")
                     if not buy and st.bid_oid and self._ask_leaves_no_sellable_lot(st, kwargs["sz"]):
                         raise SubmissionSkipped("Reconcile the resting bid before selling the final lot")
         context = getattr(getattr(self, '_quote_cancel_local', None), 'context', None)
@@ -2548,9 +2548,23 @@ class HyperliquidSpreadBot:
             st, False) < EXCHANGE_MIN_ORDER_USD
 
     def _auto_finishing_inventory(self, st: MarketState, ask) -> bool:
-        return bool(self.cfg.auto_group_id and (
-            st.ask_oid and self._ask_leaves_no_sellable_lot(st, st.ask_quantity)
-            or ask and self._ask_leaves_no_sellable_lot(st, ask["sz"])))
+        if not self.cfg.auto_group_id:
+            return False
+        if st.ask_oid:
+            return self._ask_leaves_no_sellable_lot(st, st.ask_quantity)
+        if ask:
+            return self._ask_leaves_no_sellable_lot(st, ask["sz"])
+        if st.bid_oid:
+            return False
+        # A canceled ask can still reserve tokens until the account update.
+        # Give its replacement priority before opening a bid we would pull.
+        price = self.maker_quote_px(st, False)
+        position = math.floor(st.position)
+        if price <= 0 or position * price < EXCHANGE_MIN_ORDER_USD:
+            return False
+        size = position if self.cfg.outcome_policy == "adaptive" else min(
+            position, self._standard_ask_size(price))
+        return self._ask_leaves_no_sellable_lot(st, size)
 
     def bilateral_requests(self, st: MarketState) -> Dict[bool, Dict[str, Any]]:
         """One funded bid and one inventory-backed ask. Existing holds count once."""
