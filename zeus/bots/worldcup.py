@@ -2539,7 +2539,8 @@ class HyperliquidSpreadBot:
             sell_qty = 0
         risk_exit = self.risk_block_reason(st, closing_inventory=False)
         full_size = self.cfg.full_size_quotes
-        partial_ask = (full_size and st.ask_oid and 0 < st.ask_quantity*st.quoted_ask < 10.0
+        partial_ask = (full_size and not sell_qty and st.ask_oid
+                       and 0 < st.ask_quantity * st.quoted_ask < EXCHANGE_MIN_ORDER_USD
                        and st.ask_quantity <= min(st.position, st.available_position+held_ask)
                        and st.quoted_ask > st.bid and not draining and not risk_exit)
         if partial_ask:
@@ -2563,20 +2564,23 @@ class HyperliquidSpreadBot:
             free += st.bid_quantity * st.quoted_bid
         # A sell cannot offset a buy until it has actually filled.
         remaining = max(0, self.cfg.max_position_usd-st.position*max(st.mid, bid))
-        # The residual of an accepted order is allowed below the minimum for a
-        # NEW order. Keep its queue and funding; do not cancel it because a
-        # partial fill leaves less than one new order of capacity.
-        partial_bid = (full_size and st.bid_oid and 0 < st.bid_quantity*st.quoted_bid < self.cfg.min_order_usd
-                       and st.quoted_bid < st.ask and st.bid_quantity*st.quoted_bid <= min(free, remaining)+1e-9)
+        capacity = min(free, remaining)
+        venue_minimum = max(1, math.ceil(EXCHANGE_MIN_ORDER_USD / bid))
+        resting_value = st.bid_quantity * st.quoted_bid
+        # Whole-lot rounding often leaves a nominal bid just below order_usd.
+        # Only a remainder below the venue minimum needs queue protection
+        # when a new order at the touch is unfundable or already at the same price.
+        partial_bid = (full_size and st.bid_oid and 0 < resting_value < EXCHANGE_MIN_ORDER_USD
+                       and st.quoted_bid < st.ask and resting_value <= capacity + 1e-9
+                       and (st.quoted_bid >= bid or capacity < venue_minimum * bid))
         if partial_bid:
             requests_out[True] = {"coin": st.spec.symbol, "is_buy": True, "sz": float(st.bid_quantity),
                 "limit_px": st.quoted_bid, "order_type": {"limit": {"tif": "Alo"}}, "reduce_only": False}
             return requests_out
         # floor avoids ceil(min) > floor(order): otherwise no bid is ever sent
         # on a small-priced Outcome token.
-        venue_minimum = max(1, math.ceil(EXCHANGE_MIN_ORDER_USD / bid))
         target = max(1, math.floor(self.cfg.order_usd / bid))
-        buy_qty = min(target, math.floor(min(free, remaining)/bid))
+        buy_qty = min(target, math.floor(capacity / bid))
         if (self.cfg.outcome_policy != "legacy" and getattr(self, "funds", None)
                 and st.book_bids and st.book_asks
                 and time.time() - st.book_depth_ts <= self.cfg.stale_sec
@@ -2753,7 +2757,9 @@ class HyperliquidSpreadBot:
                 if (req and self.cfg.worldcup and self.cfg.outcome_policy == "legacy"
                         and self._far_from_touch(quoted, target, buy)):
                     preserve_queue = False
-                if (req and passive and preserve_queue
+                auto_at_touch = (self.cfg.worldcup and self.cfg.auto_max_spread_bps is not None
+                                 and self.cfg.outcome_policy == "legacy" and min_bps == 0)
+                if (req and passive and preserve_queue and not auto_at_touch
                         and time.time()-getattr(st, f"{side}_order_ts") < self.cfg.maker_opening_rest_sec):
                     continue
                 if self.cfg.worldcup and req and passive and preserve_queue:

@@ -79,6 +79,53 @@ class QueuePriorityTests(unittest.TestCase):
         raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
         self.assertAlmostEqual(st.last_cancel['target_price'], .80492)
 
+    def test_rounded_nominal_bid_rejoins_best_bid_after_confirmation(self):
+        bot, st, raw, _ = self.fixture(buy=True)
+        bot.cfg.order_usd = bot.cfg.min_order_usd = 60
+        st.quoted_bid, st.bid_quantity, st.bid_order_ts = .83596, 71, time.time()
+        st.update_bbo(.83598, .83600)
+        now = st.last_book_ts
+        with patch('zeus.bots.worldcup.time.time', return_value=now):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        with patch('zeus.bots.worldcup.time.time', return_value=now + .3):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
+        self.assertEqual(st.last_cancel['target_price'], .83598)
+        bot.available_usdc = 60
+        bot._ready_to_submit_spot = Mock(return_value=True)
+        bot._parse_order_response = Mock()
+        with patch('zeus.bots.worldcup.time.time', return_value=now + .7):
+            bot.place_bilateral(st)
+        self.assertEqual(raw.order.call_args.kwargs['limit_px'], .83598)
+        self.assertEqual(raw.order.call_args.kwargs['sz'], 71)
+        self.assertEqual(raw.order.call_args.kwargs['order_type']['limit']['tif'], 'Alo')
+
+    def test_bid_remainder_rejoins_touch_when_replacement_can_be_funded(self):
+        bot, st, _, _ = self.fixture(buy=True)
+        st.bid_quantity = 5
+        st.update_bbo(.69880, .69890)
+        bot.available_usdc = 0
+        self.assertEqual(bot.bilateral_requests(st)[True]['limit_px'], .69879)
+        bot.available_usdc = 20
+        self.assertEqual(bot.bilateral_requests(st)[True]['limit_px'], .69880)
+
+    def test_ask_remainder_rejoins_touch_when_new_inventory_is_sellable(self):
+        bot, st, raw, _ = self.fixture()
+        st.position = st.ask_quantity = 10
+        st.ask_order_ts = time.time()
+        st.update_bbo(.69868, .69878)
+        self.assertEqual(bot.bilateral_requests(st)[False]['limit_px'], .69879)
+        st.position, st.available_position = 20, 10
+        now = st.last_book_ts
+        with patch('zeus.bots.worldcup.time.time', return_value=now):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        with patch('zeus.bots.worldcup.time.time', return_value=now + .3):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
+        self.assertEqual(st.last_cancel['target_price'], .69878)
+
     def test_new_maker_order_uses_touch_after_signing_wait(self):
         bot, st, raw, _ = self.fixture()
         st.update_bbo(.80491, .80651)
