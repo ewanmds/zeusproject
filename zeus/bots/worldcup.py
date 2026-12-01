@@ -2354,6 +2354,12 @@ class HyperliquidSpreadBot:
                 self.safety.publish()
         return clean
 
+    def _ask_leaves_no_sellable_lot(self, st: MarketState, sell_qty: float) -> bool:
+        """True when selling this lot leaves an unsellable venue-minimum remainder."""
+        return (sell_qty > 0
+                and max(0.0, st.position - sell_qty)
+                * self.maker_quote_px(st, False) < EXCHANGE_MIN_ORDER_USD)
+
     def bilateral_requests(self, st: MarketState) -> Dict[bool, Dict[str, Any]]:
         """One funded bid and one inventory-backed ask. Existing holds count once."""
         requests_out = {}
@@ -2374,6 +2380,12 @@ class HyperliquidSpreadBot:
         # a fresh impossible order: that only creates a reject/recover loop.
         if sell_qty and sell_qty * ask < EXCHANGE_MIN_ORDER_USD:
             sell_qty = 0
+        if (not draining and 0 < sell_qty < available
+                and self._ask_leaves_no_sellable_lot(st, sell_qty)
+                and available * ask >= EXCHANGE_MIN_ORDER_USD):
+            # Selling only the order-size clip would leave an unsellable
+            # remainder. Sell the whole still-sellable position instead.
+            sell_qty = float(available)
         risk_exit = self.risk_block_reason(st, closing_inventory=False)
         full_size = self.cfg.full_size_quotes
         partial_ask = (full_size and st.ask_oid and 0 < st.ask_quantity*st.quoted_ask < 10.0

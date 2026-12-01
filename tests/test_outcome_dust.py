@@ -17,9 +17,9 @@ class DustAndPartialBidTests(unittest.TestCase):
         return st
 
     def test_partial_bid_down_to_the_venue_minimum_keeps_volume(self):
-        bot = make_bot(order_size_usd=70, max_position_usd=120)
+        bot = make_bot(order_size_usd=30, max_position_usd=120)
         bot.available_usdc = 31.86
-        st = self.state(40)
+        st = self.state(100)
         plan = bot.bilateral_requests(st)
         self.assertIn(True, plan)
         value = plan[True]['sz'] * plan[True]['limit_px']
@@ -40,6 +40,12 @@ class DustAndPartialBidTests(unittest.TestCase):
         plan = bot.bilateral_requests(st)
         self.assertEqual(plan[False]['sz'], 40)
         self.assertEqual(plan[False]['limit_px'], st.ask)
+
+    def test_normal_ask_sells_the_whole_position_before_leaving_dust(self):
+        bot = make_bot(order_size_usd=50, max_position_usd=200)
+        plan = bot.bilateral_requests(self.state(109))
+        self.assertEqual(plan[False]["sz"], 109.0)
+        self.assertIn(True, plan)
 
     def test_residual_dust_is_bounded_by_notional_and_unknown_price(self):
         bot = make_bot()
