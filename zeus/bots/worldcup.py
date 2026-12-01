@@ -410,6 +410,7 @@ class MarketState:
     cancel_retry_until: float = 0.0
     opening_rearm_until: float = 0.0
     pending_reprices: Dict[str, Tuple[int, float, float]] = field(default_factory=dict)
+    same_price_rearm: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     last_cancel: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -426,12 +427,17 @@ class MarketState:
             return False
         self.book_revision += 1
         if not all(math.isfinite(value) for value in (bid, ask)) or bid <= 0 or ask < bid:
+            self.pending_reprices.clear()
             self.bid = self.ask = self.mid = 0.0
             self.spread_bps = math.inf
             self.book_bids, self.book_asks, self.book_depth_ts = [], [], 0.0
             self.last_book_ts = stamp
             self.book_received_at = time.time()
             return False
+        if bid != self.bid or ask == bid:
+            self.pending_reprices.pop("bid", None)
+        if ask != self.ask or ask == bid:
+            self.pending_reprices.pop("ask", None)
         self.bid = bid
         self.ask = ask
         self.mid = (bid + ask) / 2.0 if bid > 0 and ask > 0 else 0.0
@@ -698,17 +704,21 @@ class HyperliquidSpreadBot:
                     if time.time() < self._residual_ask_touch_deadline(st, self._residual_ask_deadline(st)):
                         raise SubmissionSkipped("Residual ask still has protected queue time")
                 return
-            if self.risk_block_reason(st, closing_inventory=not buy):
-                return  # A new risk/stop condition must still pull the quote.
+            if st.ask <= st.bid or self.risk_block_reason(st, closing_inventory=not buy):
+                st.pending_reprices.pop(side, None)
+                raise SubmissionSkipped("Queue preserved: no fresh executable replacement")
             request = self.bilateral_requests(st).get(buy)
             if not buy and self.rotation_requested():
                 min_bps = self.cfg.maker_drain_reprice_min_bps
             else:
                 min_bps = self.cfg.maker_reprice_min_bps
+            if not request:
+                st.pending_reprices.pop(side, None)
+                raise SubmissionSkipped("Queue preserved: replacement no longer executable")
             if self._resting_at_target(st, buy, request, min_bps):
                 st.pending_reprices.pop(side, None)
                 raise SubmissionSkipped('Queue preserved: resting quote already at target')
-            if request and target is not None and abs(float(request['limit_px'])-target) > 1e-12:
+            if target is not None and abs(float(request['limit_px'])-target) > 1e-12:
                 quoted = getattr(st, 'quoted_' + side)
                 latest = float(request['limit_px'])
                 if not (self.cfg.worldcup and self.cfg.outcome_policy == 'legacy'
@@ -716,14 +726,28 @@ class HyperliquidSpreadBot:
                         and self._far_from_touch(quoted, latest, buy)):
                     st.pending_reprices.pop(side, None)
                     raise SubmissionSkipped('Target changed during signing wait; re-evaluate')
+            if (reason == "requote" and self.cfg.auto_max_spread_bps is not None
+                    and not self._confirmed_auto_reprice(st, side, oid, target)):
+                raise SubmissionSkipped("Queue preserved: target lost confirmation")
             if (self.cfg.outcome_policy == "adaptive" and not self.rotation_requested()
-                    and request and not self._adaptive_quote_gains(st, buy, request)):
+                    and not self._adaptive_quote_gains(st, buy, request)):
                 raise SubmissionSkipped("Queue preserved: replacement gain no longer confirmed")
 
     @staticmethod
     def _far_from_touch(quoted, target, buy):
         gap = target-quoted if buy else quoted-target
         return gap * 10_000 >= target * OUTCOME_FAST_REPRICE_GAP_BPS
+
+    def _confirmed_auto_reprice(self, st, side, oid, target):
+        pending = st.pending_reprices.get(side)
+        confirm = max(self.cfg.maker_reprice_confirm_sec, self.cfg.maker_opening_rest_sec)
+        return (pending is not None and pending[:2] == (oid, target)
+                and time.time() - pending[2] >= confirm)
+
+    def _same_price_reopen_blocked(self, st, side, price):
+        requote = st.same_price_rearm.get(side)
+        return (requote is not None and abs(price - requote[0]) <= 1e-12
+                and time.time() < requote[1] and not self.rotation_requested())
 
     @staticmethod
     def patch_outcome_assets(info: Info, outcome_meta: Dict[str, Any]) -> None:
@@ -2619,8 +2643,9 @@ class HyperliquidSpreadBot:
         quoted = getattr(st, 'quoted_'+side)
         quantity = getattr(st, side+'_quantity')
         try:
+            price_move = target_px is not None and (reason == "requote" or reason == "drain" and not buy)
             local.context = ((st, buy, int(oid), target_px, reason)
-                             if reason in {"requote", "residual below maker minimum"} else None)
+                             if price_move or reason == "residual below maker minimum" else None)
             if local.context:
                 self._before_exchange_send('bulk_cancel', ([{'coin': st.spec.symbol, 'oid': int(oid)}],), {})
             st.cancel_retry_until = time.time()+2
@@ -2634,13 +2659,16 @@ class HyperliquidSpreadBot:
                                           quantity=quantity, reason=reason, target_price=target_px)
                     if self.cfg.auto_group_id:
                         capture_event("cancel", st.spec.symbol, {"session": self.safety.session_id,
-                            "policy": self.cfg.outcome_policy, "oid": int(oid), "reason": reason})
+                            "policy": self.cfg.outcome_policy, "oid": int(oid), "reason": reason,
+                            "side": side, "price": quoted, "target_price": target_px, "qty": quantity})
                     st.pending_reprices.pop(side, None)
                     if getattr(st, f"{side}_oid") == oid:
                         setattr(st, f"{side}_oid", None)
                         setattr(st, f"{side}_quantity", 0.0)
                     st.cancel_retry_until = 0
                     fast_requote = self.cfg.auto_max_spread_bps is not None and reason == "requote"
+                    if fast_requote:
+                        st.same_price_rearm[side] = (quoted, st.last_cancel["at"] + self.cfg.maker_opening_rest_sec)
                     st.pending_until = time.time()+(self.cfg.maker_requote_delay_sec if fast_requote else .35)
                     if buy:
                         delay = self.cfg.maker_requote_delay_sec if fast_requote else self.cfg.maker_opening_rest_sec
@@ -2671,7 +2699,10 @@ class HyperliquidSpreadBot:
                 self.cancel_bilateral_side(st, True, "drain")
             return
         hard_block = self.risk_block_reason(st, closing_inventory=True)
+        if not hard_block and st.ask <= st.bid:
+            hard_block = "waiting bbo: locked book"
         if hard_block:
+            st.pending_reprices.clear()
             # A quiet or briefly disconnected book does not invalidate a
             # resting post-only quote. Pulling it on every stale tick loses
             # queue and creates an endless open/cancel loop in low-activity
@@ -2682,6 +2713,7 @@ class HyperliquidSpreadBot:
             st.last_action = hard_block
             return
         if st.reconcile_required or time.time() < st.pending_until:
+            st.pending_reprices.clear()
             st.last_action = "await account reconciliation"
             return
         plan = self.bilateral_requests(st)
@@ -2751,18 +2783,16 @@ class HyperliquidSpreadBot:
                         return
                 # Normal repricing preserves queue age. Budget/risk/drain pulls
                 # bypass this hold, as do quotes which are no longer passive.
-                urgent_sell = not buy and bool(exit_requested
-                    or self.risk_block_reason(st, closing_inventory=False))
+                urgent_sell = not buy and exit_requested
                 preserve_queue = (not urgent_sell or (not buy and preserve_exit_queue))
-                if (req and self.cfg.worldcup and self.cfg.outcome_policy == "legacy"
+                auto_reprice = self.cfg.auto_max_spread_bps is not None and not exit_requested
+                if (req and not auto_reprice and self.cfg.worldcup and self.cfg.outcome_policy == "legacy"
                         and self._far_from_touch(quoted, target, buy)):
                     preserve_queue = False
-                auto_at_touch = (self.cfg.worldcup and self.cfg.auto_max_spread_bps is not None
-                                 and self.cfg.outcome_policy == "legacy" and min_bps == 0)
-                if (req and passive and preserve_queue and not auto_at_touch
+                if (req and passive and preserve_queue and not auto_reprice
                         and time.time()-getattr(st, f"{side}_order_ts") < self.cfg.maker_opening_rest_sec):
                     continue
-                if self.cfg.worldcup and req and passive and preserve_queue:
+                if self.cfg.worldcup and req and (auto_reprice or passive and preserve_queue):
                     # A rotation drain still benefits from queue priority: a
                     # one-tick flicker must persist before we cancel the sell.
                     now = time.time()
@@ -2771,7 +2801,9 @@ class HyperliquidSpreadBot:
                         st.pending_reprices[side] = (oid, target, now)
                         st.last_action = side+' target confirmation; queue preserved'
                         continue
-                    if now-pending[2] < self.cfg.maker_reprice_confirm_sec:
+                    if auto_reprice and not self._confirmed_auto_reprice(st, side, oid, target):
+                        continue
+                    if not auto_reprice and now-pending[2] < self.cfg.maker_reprice_confirm_sec:
                         continue
                 if req and passive and not urgent_sell and self.cfg.outcome_policy != "legacy":
                     improves = self._adaptive_quote_gains(st, buy, req)
@@ -2787,6 +2819,9 @@ class HyperliquidSpreadBot:
                 return
             if not req or buy and time.time() < st.opening_rearm_until:
                 continue
+            if self._same_price_reopen_blocked(st, side, req["limit_px"]):
+                st.last_action = "Waiting before reopening at the canceled price"
+                return
             if not self.cfg.live:
                 st.last_action = "dry bilateral quotes (no simulated fills)"
                 return
@@ -2806,6 +2841,9 @@ class HyperliquidSpreadBot:
                             return
                         req = self.bilateral_requests(st).get(buy)
                         if req is None or buy and self.rotation_requested():
+                            return
+                        if self._same_price_reopen_blocked(st, side, req["limit_px"]):
+                            st.last_action = "Waiting before reopening at the canceled price"
                             return
                         if float(req["sz"]) * float(req["limit_px"]) < EXCHANGE_MIN_ORDER_USD:
                             st.last_action = "skip sub-minimum order"

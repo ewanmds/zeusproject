@@ -70,12 +70,18 @@ class QueuePriorityTests(unittest.TestCase):
         self.assertEqual(st.pending_reprices, {})
         raw.bulk_cancel.assert_not_called()
 
-    def test_schalke_ask_far_from_touch_reprices_without_opening_hold(self):
+    def test_schalke_ask_far_from_touch_requires_a_stable_replacement(self):
         bot, st, raw, _ = self.fixture()
         st.position, st.available_position, st.ask_quantity = 14, 0, 14
         st.quoted_ask, st.ask_order_ts = .80651, time.time()
         st.update_bbo(.80491, .80492)
-        bot.place_bilateral(st)
+        now = st.last_book_ts
+        with patch('zeus.bots.worldcup.time.time', return_value=now):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        with patch('zeus.bots.worldcup.time.time', return_value=now + 2.1):
+            st.update_bbo(.80491, .80492)
+            bot.place_bilateral(st)
         raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
         self.assertAlmostEqual(st.last_cancel['target_price'], .80492)
 
@@ -88,14 +94,15 @@ class QueuePriorityTests(unittest.TestCase):
         with patch('zeus.bots.worldcup.time.time', return_value=now):
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_not_called()
-        with patch('zeus.bots.worldcup.time.time', return_value=now + .3):
+        with patch('zeus.bots.worldcup.time.time', return_value=now + 2.1):
+            st.update_bbo(.83598, .83600)
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
         self.assertEqual(st.last_cancel['target_price'], .83598)
         bot.available_usdc = 60
         bot._ready_to_submit_spot = Mock(return_value=True)
         bot._parse_order_response = Mock()
-        with patch('zeus.bots.worldcup.time.time', return_value=now + .7):
+        with patch('zeus.bots.worldcup.time.time', return_value=now + 2.5):
             bot.place_bilateral(st)
         self.assertEqual(raw.order.call_args.kwargs['limit_px'], .83598)
         self.assertEqual(raw.order.call_args.kwargs['sz'], 71)
@@ -121,7 +128,8 @@ class QueuePriorityTests(unittest.TestCase):
         with patch('zeus.bots.worldcup.time.time', return_value=now):
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_not_called()
-        with patch('zeus.bots.worldcup.time.time', return_value=now + .3):
+        with patch('zeus.bots.worldcup.time.time', return_value=now + 2.1):
+            st.update_bbo(.69868, .69878)
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
         self.assertEqual(st.last_cancel['target_price'], .69878)
@@ -171,7 +179,8 @@ class QueuePriorityTests(unittest.TestCase):
         with patch('zeus.bots.worldcup.time.time', return_value=now+.1):
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_not_called()
-        with patch('zeus.bots.worldcup.time.time', return_value=now+.3):
+        with patch('zeus.bots.worldcup.time.time', return_value=now+2.1):
+            st.update_bbo(.69868, .69878)
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_called_once_with([{'coin': '#101', 'oid': 123}])
         self.assertIsNone(st.ask_oid)
@@ -189,7 +198,7 @@ class QueuePriorityTests(unittest.TestCase):
         bot, st, raw, now = self.fixture()
         bot.cfg.maker_reprice_min_bps = 0.0  # exercise the late recheck, not the freeze
         st.update_bbo(.69868, .69878)
-        st.pending_reprices['ask'] = (123, .69878, now-1)
+        st.pending_reprices['ask'] = (123, .69878, now-3)
         real_plan = bot.bilateral_requests
         def flickering_plan(state):
             request = real_plan(state)
@@ -199,13 +208,14 @@ class QueuePriorityTests(unittest.TestCase):
             bot.place_bilateral(st)
         raw.bulk_cancel.assert_not_called()
         self.assertEqual(st.ask_oid, 123)
-        self.assertEqual(bot.stats.requotes_skipped, 1)
+        self.assertEqual(bot.stats.cancels_sent, 0)
         self.assertEqual(st.cancel_retry_until, 0)
         self.assertEqual(bot.safety.phase, 'running')
 
     def test_book_is_rechecked_after_real_signing_wrapper_acquires_its_lock(self):
         bot, st, raw, now = self.fixture()
         st.update_bbo(.69868, .69878)
+        st.pending_reprices['ask'] = (123, .69878, now-3)
         with tempfile.TemporaryDirectory() as root:
             signer = SigningCoordinator(root, 'offline-test-wallet')
             @contextmanager
@@ -223,6 +233,69 @@ class QueuePriorityTests(unittest.TestCase):
         self.assertEqual(bot.safety.phase, 'running')
         bot._pause_execution.assert_not_called()
         self.assertFalse(bot.safety.pending_cloids)
+
+    def test_disappearing_replacement_during_signing_keeps_the_resting_bid(self):
+        for unavailable in ("wide spread", "locked book", "no funds", "no confirmation"):
+            with self.subTest(unavailable=unavailable):
+                bot, st, raw, now = self.fixture(buy=True)
+                st.update_bbo(.69880, .69890)
+                st.pending_reprices['bid'] = (123, .69880, now-3)
+                with tempfile.TemporaryDirectory() as root:
+                    signer = SigningCoordinator(root, 'offline-test-wallet')
+
+                    @contextmanager
+                    def delayed_lock():
+                        if unavailable == "wide spread":
+                            st.update_bbo(.69880, .72000)
+                        elif unavailable == "locked book":
+                            st.update_bbo(.69880, .69880)
+                        elif unavailable == "no funds":
+                            st.position = 160
+                        else:
+                            st.update_bbo(.69879, .69890)
+                            st.update_bbo(.69880, .69890)
+                        yield
+
+                    bot.exchange = bot.safety.wrap(signer.wrap(bot._queue_checked_exchange(raw)))
+                    with patch.object(signer, 'transaction', side_effect=delayed_lock):
+                        bot.cancel_bilateral_side(st, True, 'requote', target_px=.69880)
+                raw.bulk_cancel.assert_not_called()
+                self.assertEqual(st.bid_oid, 123)
+                self.assertEqual(bot.stats.requotes_skipped, 1)
+
+    def test_liverpool_book_return_does_not_restart_the_bid_queue(self):
+        bot, st, raw, _ = self.fixture(buy=True)
+        st.quoted_bid, st.bid_quantity = .83725, 71
+        st.update_bbo(.83726, .83736)
+        now = st.last_book_ts
+        with patch('zeus.bots.worldcup.time.time', return_value=now):
+            bot.place_bilateral(st)
+        with patch('zeus.bots.worldcup.time.time', return_value=now+1.9):
+            st.update_bbo(.83725, .83736)
+            st.update_bbo(.83726, .83736)
+        with patch('zeus.bots.worldcup.time.time', return_value=now+2.1):
+            bot.place_bilateral(st)
+        raw.bulk_cancel.assert_not_called()
+        self.assertEqual(st.bid_oid, 123)
+
+    def test_post_cancel_return_to_same_price_waits_but_new_price_can_quote(self):
+        bot, st, raw, now = self.fixture(buy=True)
+        st.update_bbo(.69880, .69890)
+        st.pending_reprices['bid'] = (123, .69880, now-3)
+        bot.cancel_bilateral_side(st, True, 'requote', target_px=.69880)
+        raw.bulk_cancel.assert_called_once()
+        expires = st.same_price_rearm['bid'][1]
+        bot.available_usdc = 70
+        bot._ready_to_submit_spot = Mock(return_value=True)
+        bot._parse_order_response = Mock()
+        with patch('zeus.bots.worldcup.time.time', return_value=expires-1):
+            st.update_bbo(.69879, .69890)
+            bot.place_bilateral(st)
+        raw.order.assert_not_called()
+        with patch('zeus.bots.worldcup.time.time', return_value=expires-.5):
+            st.update_bbo(.69880, .69890)
+            bot.place_bilateral(st)
+        self.assertEqual(raw.order.call_args.kwargs['limit_px'], .69880)
 
     def test_manual_exit_and_inventory_limit_do_not_wait_for_price_confirmation(self):
         bot, st, raw, now = self.fixture()
