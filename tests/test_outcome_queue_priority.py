@@ -235,6 +235,31 @@ class QueuePriorityTests(unittest.TestCase):
         raw.bulk_cancel.assert_not_called()
         raw.order.assert_not_called()
 
+    def test_washington_exact_l2_wins_over_conflicting_bbo_at_same_exchange_time(self):
+        for level_first in (False, True):
+            with self.subTest(level_first=level_first):
+                bot, st, _, _ = self.fixture()
+                bot.wake = threading.Event()
+                stamp = int(st.last_book_ts * 1000) + 10
+                l2 = {'coin': '#101', 'time': stamp, 'levels': [
+                    [{'px': '0.70110', 'sz': '382'}],
+                    [{'px': '0.70137', 'sz': '34'}],
+                ]}
+                bbo = {'coin': '#101', 'time': stamp,
+                       'bbo': [{'px': '0.70109'}, {'px': '0.70210'}]}
+                if level_first:
+                    bot.on_l2_book(l2)
+                    bot.on_bbo(bbo)
+                else:
+                    bot.on_bbo(bbo)
+                    bot.on_l2_book(l2)
+                self.assertEqual(st.book_source, 'l2')
+                self.assertEqual(bot.maker_quote_px(st, True), .70110)
+                self.assertEqual(bot.maker_quote_px(st, False), .70137)
+                bot.on_bbo({**bbo, 'time': stamp+1})
+                self.assertEqual(st.book_source, 'ws')
+                self.assertEqual(bot.maker_quote_px(st, False), .70210)
+
     def test_sustained_price_change_reprices_once_after_confirmation(self):
         # Exercise Linux-like submillisecond clock steps on every platform.
         clock = count(time.time(), .0001)

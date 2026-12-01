@@ -421,10 +421,16 @@ class MarketState:
     def position_usd(self) -> float:
         return self.position * self.mid if self.mid > 0 else 0.0
 
-    def update_bbo(self, bid: float, ask: float, ts_ms: Optional[int] = None) -> bool:
+    def update_bbo(self, bid: float, ask: float, ts_ms: Optional[int] = None, *, source=None) -> bool:
         stamp = ts_ms/1000.0 if ts_ms else time.time()
         if not math.isfinite(stamp) or stamp < self.last_book_ts or stamp > time.time()+1:
             return False
+        # BBO and full-depth snapshots can disagree at the same exchange
+        # timestamp. Arrival order cannot make the BBO summary newer.
+        if stamp == self.last_book_ts and source == "ws" and self.book_source in ("l2", "rest"):
+            return False
+        if source is not None:
+            self.book_source = source
         self.book_revision += 1
         if not all(math.isfinite(value) for value in (bid, ask)) or bid <= 0 or ask < bid:
             self.pending_reprices.clear()
@@ -1604,8 +1610,7 @@ class HyperliquidSpreadBot:
             with self.lock:
                 for local_symbol, st in self.states.items():
                     if coin_matches(local_symbol, symbol):
-                        if st.update_bbo(bid, ask, int(payload.get("time", 0) or 0)):
-                            st.book_source = "ws"
+                        st.update_bbo(bid, ask, int(payload.get("time", 0) or 0), source="ws")
                         break
             self.wake.set()
         except Exception:
@@ -1627,9 +1632,8 @@ class HyperliquidSpreadBot:
             with self.lock:
                 for local_symbol, st in self.states.items():
                     if coin_matches(local_symbol, symbol):
-                        if not st.update_bbo(bid, ask, stamp_ms):
+                        if not st.update_bbo(bid, ask, stamp_ms, source="l2"):
                             return
-                        st.book_source = "l2"
                         st.book_bids = self._depth_levels(levels[0])
                         st.book_asks = self._depth_levels(levels[1])
                         st.book_depth_ts = stamp_ms/1000.0 if stamp_ms else time.time()
@@ -1759,11 +1763,10 @@ class HyperliquidSpreadBot:
                         continue
                     st.last_rest_book_ts = time.time()
                     if (st.book_revision != requested_versions[symbol] or st.last_book_ts > requested_at
-                            or not st.update_bbo(bids[0][0], asks[0][0], stamp_ms)):
+                            or not st.update_bbo(bids[0][0], asks[0][0], stamp_ms, source="rest")):
                         continue  # A newer WS/L2 message won while REST was in flight.
                     st.book_bids, st.book_asks = bids, asks
                     st.book_depth_ts = stamp_ms / 1000.0 if stamp_ms else 0.0
-                    st.book_source = "rest"
                     if st.last_error.startswith("REST bbo"):
                         st.last_error = ""
                     updated += 1
@@ -1773,7 +1776,7 @@ class HyperliquidSpreadBot:
 
     def fetch_rest_book(self, symbol):
         try:
-            book = read_info(self.cfg.base_url, {"type": "l2Book", "coin": symbol}, timeout=1.5)
+            book = read_info(self.cfg.base_url, {"type": "l2Book", "coin": symbol, "nSigFigs": None}, timeout=1.5)
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 429:
                 raise RateLimited("429 backoff") from exc
@@ -3486,6 +3489,8 @@ class HyperliquidSpreadBot:
             avg_spread = sum(spreads) / len(spreads) if spreads else 0.0
             now = time.time()
             quotes = [{"market": st.spec.symbol,
+                       "best_bid": st.bid if st.has_bbo else None,
+                       "best_ask": st.ask if st.has_bbo else None,
                        "bid_price": st.quoted_bid if st.bid_oid else None,
                        "bid_size": st.bid_quantity if st.bid_oid else 0,
                        "bid_age_sec": max(0, now-st.bid_order_ts) if st.bid_oid else None,
