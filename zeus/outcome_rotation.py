@@ -61,6 +61,7 @@ class OutcomeRotation:
                          last_rank_check=0.0,
                          market_rank=selection.get("rank"))
             group["config"]["outcome_policy"] = config.get("outcome_policy", "legacy")
+            group["market_entry_cutoff"] = config.get("outcome_entry_cutoff")
             group.pop("adaptive_rotation_read", None)
             group["members"].add(session["session_id"])
             if self.thread is None or not self.thread.is_alive():
@@ -316,7 +317,7 @@ class OutcomeRotation:
         info = (getattr(self.owner, "procs", {}) or {}).get(current_id)
         manual, terminal, drain_reason = self._exit_context(current, info)
 
-        from zeus.session_targets import finish_reason
+        from zeus.session_targets import finish_reason, market_cutoff_reason
         with self.lock:
             group = self.groups.get(group_id)
             if group is None or group["cancelled"] or current_id != group["current"]:
@@ -324,6 +325,7 @@ class OutcomeRotation:
             reason = finish_reason(
                 {**config, "session_volume_carry": group.get("volume_carry", 0)},
                 current.get("volume_usd"), now)
+            market_cutoff = market_cutoff_reason(group.get("market_entry_cutoff"), now)
         if manual or terminal or reason or state == "finishing":
             with self.lock:
                 group = self.groups.get(group_id)
@@ -346,6 +348,12 @@ class OutcomeRotation:
             if group is None or group["cancelled"] or current_id != group["current"]:
                 return
             state = group["state"]
+            if market_cutoff and current["running"] and state != "draining" and info and info.get("stop_file"):
+                path = Path(info["stop_file"]).with_name("drain.json")
+                if not path.exists():
+                    atomic_json(path, {"requested_at": now, "reason": market_cutoff, "recover_auto": True})
+                group.update(state="draining", reason=market_cutoff)
+                return
             if state == "blocked":
                 # Old stop confirmation can arrive long after the drain.
                 if current["running"]:

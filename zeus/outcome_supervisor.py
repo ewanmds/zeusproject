@@ -258,6 +258,14 @@ class OutcomeSupervisor:
                 drain_file = stop_file.with_name("drain.json")
                 drain = read_json(drain_file) if drain_file.exists() else {}
                 drain = drain if isinstance(drain, dict) else {}
+                from zeus.session_targets import finish_reason, market_cutoff_reason, rotation_exit_reason
+                cfg = meta.get("config") or {}
+                cutoff = market_cutoff_reason(cfg.get("outcome_entry_cutoff"), now)
+                if (cutoff and not drain and not stop_file.exists() and not meta.get("exit_requested")
+                        and cfg.get("auto_group_id") and cfg.get("auto_rotate", True)
+                        and not finish_reason(cfg, None, now)):
+                    drain = {"reason": cutoff, "recover_auto": True, "requested_at": now}
+                    atomic_json(drain_file, drain)
                 terminal_drain = bool(drain.get("manual") or drain.get("session_finished"))
                 reason = str((drain.get("reason") if terminal_drain else meta.get("stop_reason"))
                              or drain.get("reason") or "")
@@ -265,7 +273,7 @@ class OutcomeSupervisor:
                 manual = bool(drain.get("manual")) or reason_l.startswith("manual stop")
                 risk_exit = reason_l.startswith(("session stop loss", "session take profit",
                                                  "inventory stop"))
-                rotation = (reason_l.startswith("low executed")
+                rotation = (rotation_exit_reason(reason)
                             and not (terminal_drain or manual_taker or stop_file.exists()))
                 resume_exit = bool((meta.get("config") or {}).get("resume_exit"))
                 if rotation or resume_exit or manual_taker or manual or risk_exit or meta.get('manual_ioc_blocked'):
@@ -335,10 +343,11 @@ class OutcomeSupervisor:
                         "Outcome auto-recovery %s failed (%s): %s", sid, failures, detail)
 
     def _restore_confirmed_rotation(self, record, group_id):
+        from zeus.session_targets import rotation_exit_reason
         stop = record.get("stop_file")
         config = record.get("config") or {}
-        if (not stop or not config.get("auto_group_id")
-                or not str(record.get("stop_reason") or "").startswith("low executed")):
+        reason = record.get("stop_reason")
+        if not stop or not config.get("auto_group_id") or reason and not rotation_exit_reason(reason):
             return
         with self.rotation.lock:
             if group_id in self.rotation.groups or Path(stop).exists():
@@ -348,7 +357,8 @@ class OutcomeSupervisor:
             except (OSError, ValueError):
                 return
             if (not isinstance(drain, dict) or not drain.get("recover_auto")
-                    or drain.get("manual") or drain.get("session_finished")):
+                    or drain.get("manual") or drain.get("session_finished")
+                    or not rotation_exit_reason(drain.get("reason"))):
                 return
             self.rotation.register(
                 {"session_id": record["session_id"], "market": record["symbols"][0]},
@@ -1204,9 +1214,10 @@ class OutcomeSupervisor:
         seed["group_id"] = config.get("auto_group_id") or session_id
         seed["resume_rotation"] = (not exit_only) and bool(config.get("auto_rotate", True))
         if rotation_drain:
+            from zeus.session_targets import rotation_exit_reason
             if (not exit_only or manual_taker or rotation_drain.get("manual")
                     or rotation_drain.get("session_finished")
-                    or not str(rotation_drain.get("reason", "")).startswith("low executed")):
+                    or not rotation_exit_reason(rotation_drain.get("reason"))):
                 raise ValueError("Invalid automatic rotation recovery")
             prior = self._entry(journal_path, old)
             values.update(auto_rotate=True)

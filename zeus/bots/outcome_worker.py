@@ -107,11 +107,15 @@ def run_worker(config_path, bot_factory=None):
                     "market": cfg.symbols[0], "pid": os.getpid(), "started": started,
                     "ts": time.time(), "config": public["config"]}
         if bot is not None and not final:
-            from zeus.session_targets import finish_reason
-            reason = finish_reason(public['config'], snap.get('volume_usd'), time.time())
+            from zeus.session_targets import finish_reason, market_cutoff_reason
+            now = time.time()
+            reason = finish_reason(public['config'], snap.get('volume_usd'), now)
+            cutoff = market_cutoff_reason(cfg.outcome_entry_cutoff, now)
             drain = runtime/'drain.json'
-            if reason and not drain.exists():
-                atomic_json(drain, {'requested_at': time.time(), 'reason': reason, 'session_finished': True})
+            if (reason or cutoff) and not drain.exists():
+                rotate = bool(cutoff and not reason and cfg.auto_group_id and public['config'].get('auto_rotate', True))
+                atomic_json(drain, {'requested_at': now, 'reason': reason or cutoff,
+                                    'session_finished': not rotate, 'recover_auto': rotate})
                 bot.wake.set()
         funds = getattr(bot, "funds", None)
         if funds is not None and cfg.auto_group_id and (final or time.monotonic() - last_claim_at >= 4):

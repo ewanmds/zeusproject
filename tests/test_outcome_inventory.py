@@ -137,6 +137,14 @@ class OutcomeInventoryTests(unittest.TestCase):
         self.assertEqual(snap['inventory_risk_context'][0]['last_forced_exit'], st.last_inventory_exit)
         self.assertEqual(snap['gross_closed_pnl'], 0)
 
+    def test_inventory_stop_needs_maker_ask_to_confirm_loss(self):
+        bot, st = self.bot(40, 40*.87581)
+        self.assertTrue(bot.sync_account())
+        st.update_bbo(.8400, .87552)
+        self.assertIsNone(bot.inventory_risk_reason(st))
+        st.update_bbo(.8400, .8500)
+        self.assertIn('inventory stop', bot.inventory_risk_reason(st))
+
 
 if __name__ == '__main__':
     unittest.main()

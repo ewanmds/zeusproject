@@ -809,10 +809,11 @@ class HyperliquidSpreadBot:
             return None
         if not st.has_bbo or not self._book_fresh(st):
             return None
-        mark = st.mid if st.mid > 0 else st.bid
-        notional = st.position * mark
-        if notional >= 2.0 and st.avg_entry_px > 0 and mark > 0:
-            loss_bps = (st.avg_entry_px - mark) / st.avg_entry_px * 10_000.0
+        # Outcome exits use the maker ask. A fall on the bid alone can
+        # drag down the mid even when the passive exit price is unchanged.
+        ask = self.maker_quote_px(st, False)
+        if st.position * ask >= 2.0 and st.avg_entry_px > 0:
+            loss_bps = (st.avg_entry_px - ask) / st.avg_entry_px * 10_000.0
             if loss_bps >= self.cfg.inventory_stop_bps:
                 return (f"inventory stop {loss_bps:.0f}bps >= "
                         f"{self.cfg.inventory_stop_bps:.0f}bps")
@@ -2419,11 +2420,12 @@ class HyperliquidSpreadBot:
 
     # ------------------------------------------------------------ order logic
     def _session_target_reason(self):
-        from zeus.session_targets import finish_reason
-        return finish_reason({'session_expires_at': self.cfg.session_expires_at,
-                                'outcome_entry_cutoff': self.cfg.outcome_entry_cutoff,
-                                'target_volume_usd': self.cfg.target_volume_usd,
-                                'session_volume_carry': self.cfg.session_volume_carry}, self.stats.volume_usd, time.time())
+        from zeus.session_targets import finish_reason, market_cutoff_reason
+        now = time.time()
+        return (finish_reason({'session_expires_at': self.cfg.session_expires_at,
+                               'target_volume_usd': self.cfg.target_volume_usd,
+                               'session_volume_carry': self.cfg.session_volume_carry}, self.stats.volume_usd, now)
+                or market_cutoff_reason(self.cfg.outcome_entry_cutoff, now))
 
     def rotation_requested(self) -> bool:
         return bool(self._session_target_reason() or getattr(self.cfg, "resume_exit", False) or getattr(self, "exit_reason", "")
@@ -2843,6 +2845,10 @@ class HyperliquidSpreadBot:
     def finish_rotation_if_flat(self) -> None:
         if not self.rotation_requested() or not self.running or self.safety.phase != "running":
             return
+        from zeus.session_targets import market_cutoff_reason
+        cutoff = market_cutoff_reason(self.cfg.outcome_entry_cutoff, time.time())
+        if cutoff and self.cfg.rotation_file and not os.path.exists(self.cfg.rotation_file):
+            return  # The supervised worker publishes the recoverable drain first.
         with self.safety.lock:
             with self.lock:
                 blocked = any(
@@ -2861,6 +2867,8 @@ class HyperliquidSpreadBot:
             intent = self._rotation_taker_intent()
             if intent:
                 self.safety.metadata.update(exit_requested=True, stop_reason=intent["reason"])
+            elif cutoff and not self.safety.metadata.get("stop_reason"):
+                self.safety.metadata.update(exit_requested=True, stop_reason=cutoff)
             self.request_stop()
 
     def _prepare_spot_request(self, st, previous):
@@ -3323,8 +3331,10 @@ class HyperliquidSpreadBot:
                     self.request_maker_exit(
                         self.safety.metadata.get("stop_reason") or "Explicitly resumed maker exit")
                 elif not self.cfg.resume_trading and self.rotation_requested():
-                    self.request_maker_exit(
-                        getattr(self, "exit_reason", "") or "Maker exit requested at start")
+                    from zeus.session_targets import MARKET_CUTOFF_REASON
+                    if self._session_target_reason() != MARKET_CUTOFF_REASON:
+                        self.request_maker_exit(
+                            getattr(self, "exit_reason", "") or "Maker exit requested at start")
                 else:
                     self.status = "resumed trading"
             elif any(position or orders for _, position, orders in initial):
