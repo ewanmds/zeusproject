@@ -915,10 +915,7 @@ class WorkspaceProjectionTests(unittest.TestCase):
             get_worldcup_stats=lambda: {'display_bots': []},
             get_grid_stats=lambda: {'bots': []},
             obi_procs={}, _session_files=lambda: [])
-        runtimes = Runtimes.__new__(Runtimes)
-        runtimes.root, runtimes.store, runtimes.accounts, runtimes.factory = Path('.'), None, None, None
-        runtimes.items, runtimes.locks, runtimes.read_locks = {}, {}, {}
-        runtimes.cache, runtimes.guard, runtimes.source, runtimes.revisions = {}, threading.RLock(), 'x', {}
+        runtimes = Runtimes(Path('.'), None, None)
         runtimes.manager = lambda owner: manager
         snapshot = runtimes.snapshot('owner')
         grouped = next(s for s in snapshot['sessions'] if s['id'] == 'group')
@@ -930,6 +927,29 @@ class WorkspaceProjectionTests(unittest.TestCase):
         self.assertIn('Residual order', grouped['reason'])
         self.assertIsNone(grouped['volume_usd'])
         self.assertEqual(grouped['known_volume_usd'], 18)
+
+    def test_confirmed_history_reuses_projection_and_refreshes_changed_stats(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'stats.json'
+            path.write_text('{"volume_usd": 100}')
+            record = {'session_id': 'leg', 'config': {'auto_group_id': 'group'},
+                      'cleanup_confirmed': True, 'stats_file': str(path)}
+            entry = Mock(side_effect=lambda *_: {
+                **record, **json.loads(path.read_text()), 'running': False,
+                'accounting_complete': True, 'phase': 'stopped',
+                'net_pnl': 0, 'fees': 0, 'fills': 1,
+            })
+            outcome = SimpleNamespace(records=lambda: [('journal', record)], _entry=entry)
+            runtime = Runtimes(folder, None, None)
+            first = runtime._outcome_history('owner', outcome, {}, set())
+            self.assertEqual(runtime._outcome_history('owner', outcome, {}, set()), first)
+            entry.assert_called_once()
+            path.write_text('{"volume_usd": 2000}')
+            revised = runtime._outcome_history('owner', outcome, {}, set())
+            self.assertEqual(revised[0]['volume_usd'], 2000)
+            self.assertEqual(entry.call_count, 2)
+            self.assertEqual(runtime._outcome_history('owner', outcome, {}, {'group'}), [])
+            self.assertEqual(entry.call_count, 2)
 
     def test_session_exposes_exit_intent_and_reason(self):
         row = {'session_id': 's1', 'market': '#101', 'market_name': 'Test',

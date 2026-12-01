@@ -139,19 +139,26 @@ export function useWorkspace() {
       socket: WebSocket | null = null,
       reconnect = 0,
       reconnectAttempt = 0,
-      wsFailures = 0;
+      socketFrameAt = 0,
+      wsFailures = 0,
+      polling = false;
     const accept = (value: Snapshot) => {
       if (alive && generation === epoch.current && store.accept(value)) {
         setSnapshot(value);
         setReceived(store.received);
         setError("");
+        return true;
       }
+      return false;
     };
     acceptRef.current = accept;
     const poll = async () => {
+      if (!alive || polling) return;
+      polling = true;
       try {
-        accept(await api<Snapshot>("/workspace"));
+        accept(await api<Snapshot>("/workspace", undefined, {}, 4500));
       } catch (e) {
+        if (!alive || generation !== epoch.current) return;
         if (e instanceof APIError && e.status === 401) {
           clear();
           return;
@@ -159,6 +166,8 @@ export function useWorkspace() {
         // Keep the last usable snapshot; the header shows the connection
         // state. Never replace real data with a global delayed banner.
         setConnection("polling");
+      } finally {
+        polling = false;
       }
     };
     const funds = async () => {
@@ -170,17 +179,20 @@ export function useWorkspace() {
       }
     };
     const scheduleReconnect = () => {
-      if (!alive) return;
+      if (!alive || reconnect) return;
       wsFailures += 1;
       if (wsFailures >= 3) {
-        // Three failed handshakes are enough. Keep the REST stream live and
-        // quiet; a page reload can retry the direct socket.
+        // A filtered direct socket must not loop forever. REST polling is
+        // already running and a page reload retries the socket cleanly.
         setConnection("polling");
         return;
       }
       const delay = Math.min(10000, 1000 * 2 ** Math.min(reconnectAttempt, 3));
       reconnectAttempt += 1;
-      reconnect = window.setTimeout(() => void open(), delay);
+      reconnect = window.setTimeout(() => {
+        reconnect = 0;
+        void open();
+      }, delay);
     };
     const open = async () => {
       if (!alive) return;
@@ -192,8 +204,9 @@ export function useWorkspace() {
       }
       let ticket = "";
       try {
-        ticket = (await api<{ ticket: string }>("/ws-ticket")).ticket;
+        ticket = (await api<{ ticket: string }>("/ws-ticket", undefined, {}, 4500)).ticket;
       } catch {
+        if (!alive || generation !== epoch.current) return;
         setConnection("polling");
         scheduleReconnect();
         return;
@@ -204,22 +217,33 @@ export function useWorkspace() {
         setConnection("polling");
         return;
       }
-      const ws = new WebSocket(url);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        setConnection("polling");
+        scheduleReconnect();
+        return;
+      }
       socket = ws;
-      ws.onopen = () => {
-        if (!alive || socket !== ws) return;
-        reconnectAttempt = 0;
-        wsFailures = 0;
-        setConnection("live");
-      };
+      socketFrameAt = Date.now();
       ws.onmessage = (e) => {
+        if (!alive || socket !== ws) return;
         try {
           const d = JSON.parse(e.data);
-          if (d.type === "workspace") accept(d);
+          if (d.type === "workspace" && (accept(d) || store.fromCurrentSource(d))) {
+            socketFrameAt = Date.now();
+            reconnectAttempt = 0;
+            wsFailures = 0;
+            setConnection("live");
+          } else if (d.type === "delayed") {
+            void poll();
+          }
         } catch {}
       };
       ws.onclose = () => {
         if (!alive || socket !== ws) return;
+        socket = null;
         setConnection("polling");
         void poll();
         scheduleReconnect();
@@ -234,10 +258,17 @@ export function useWorkspace() {
     void funds();
     void open();
     const timer = window.setInterval(() => {
-      // The WebSocket normally publishes every 0.5 s. If it is unavailable,
-      // keep a one-second REST fallback so the card never jumps to a stale
-      // banner on mobile networks where direct sockets are filtered.
-      if (!document.hidden && Date.now() - store.received > 1200) void poll();
+      if (document.hidden) return;
+      const now = Date.now();
+      if (socket && now - socketFrameAt >= 6000) {
+        // An open socket with no usable updates must reconnect too.
+        const stalled = socket;
+        socket = null;
+        stalled.close();
+        setConnection("polling");
+        scheduleReconnect();
+      }
+      if (now - store.received > 900) void poll();
     }, 1000);
     const balanceTimer = window.setInterval(funds, 20000);
     const visible = () => {

@@ -71,6 +71,29 @@ describe("tenant snapshots", () => {
     expect(s.accept(frame(1, "a", "server-b", 101))).toBe(true);
     expect(s.accept(frame(9, "a", "server-a", 102))).toBe(false);
   });
+  it("does not refresh the connection timestamp for a repeated snapshot", () => {
+    const s = new SnapshotStore("a");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+    try {
+      expect(s.accept(frame(3))).toBe(true);
+      clock.mockReturnValue(9000);
+      expect(s.accept(frame(3))).toBe(false);
+      expect(s.received).toBe(1000);
+      expect(s.accept(frame(4))).toBe(true);
+      expect(s.received).toBe(9000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+  it("recognizes socket frames overtaken by polling without overwriting data", () => {
+    const s = new SnapshotStore("a");
+    expect(s.accept(frame(4))).toBe(true);
+    expect(s.fromCurrentSource(frame(3))).toBe(true);
+    expect(s.accept(frame(3))).toBe(false);
+    expect(s.current?.revision).toBe(4);
+    expect(s.fromCurrentSource(frame(4, "b"))).toBe(false);
+    expect(s.fromCurrentSource(frame(4, "a", "old-server"))).toBe(false);
+  });
   it("never accepts an older server timestamp", () => {
     const s = new SnapshotStore("a");
     s.accept(frame(5));
