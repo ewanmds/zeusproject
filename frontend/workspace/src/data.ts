@@ -20,13 +20,11 @@ export async function api<T>(
   path: string,
   body?: unknown,
   headers: Record<string, string> = {},
+  timeoutMs = body === undefined ? 12000 : 45000,
 ): Promise<T> {
   const generation = authGeneration;
   const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(),
-    body === undefined ? 12000 : 45000,
-  );
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch("/api/v2" + path, {
       method: body === undefined ? "GET" : "POST",
@@ -106,14 +104,20 @@ export class SnapshotStore {
   received = 0;
   retired = new Set<string>();
   constructor(public owner: string) {}
+  private valid(frame: Snapshot) {
+    return (
+      frame.type === "workspace" &&
+      frame.owner === this.owner &&
+      typeof frame.source_id === "string" &&
+      Number.isFinite(frame.revision) &&
+      Number.isFinite(frame.published_at)
+    );
+  }
+  fromCurrentSource(frame: Snapshot) {
+    return this.valid(frame) && this.current?.source_id === frame.source_id;
+  }
   accept(frame: Snapshot) {
-    if (
-      frame.type !== "workspace" ||
-      frame.owner !== this.owner ||
-      !Number.isFinite(frame.revision) ||
-      !Number.isFinite(frame.published_at)
-    )
-      return false;
+    if (!this.valid(frame)) return false;
     const old = this.current;
     if (old?.source_id === frame.source_id && frame.revision <= old.revision)
       return false;

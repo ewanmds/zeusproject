@@ -85,6 +85,15 @@ describe("tenant snapshots", () => {
       clock.mockRestore();
     }
   });
+  it("recognizes socket frames overtaken by polling without overwriting data", () => {
+    const s = new SnapshotStore("a");
+    expect(s.accept(frame(4))).toBe(true);
+    expect(s.fromCurrentSource(frame(3))).toBe(true);
+    expect(s.accept(frame(3))).toBe(false);
+    expect(s.current?.revision).toBe(4);
+    expect(s.fromCurrentSource(frame(4, "b"))).toBe(false);
+    expect(s.fromCurrentSource(frame(4, "a", "old-server"))).toBe(false);
+  });
   it("never accepts an older server timestamp", () => {
     const s = new SnapshotStore("a");
     s.accept(frame(5));

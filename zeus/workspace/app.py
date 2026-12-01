@@ -431,7 +431,7 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
                     # browser keeps the last real snapshot and flags it delayed.
                     try: await ws.send_json({'type': 'delayed'})
                     except Exception: break
-                await asyncio.sleep(.5)
+                await asyncio.sleep(.35)
             await ws.close(code=1008)
         except (WebSocketDisconnect, RuntimeError): pass
 

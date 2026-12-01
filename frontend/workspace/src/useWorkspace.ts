@@ -155,7 +155,7 @@ export function useWorkspace() {
       if (!alive || polling) return;
       polling = true;
       try {
-        accept(await api<Snapshot>("/workspace"));
+        accept(await api<Snapshot>("/workspace", undefined, {}, 4500));
       } catch (e) {
         if (!alive || generation !== epoch.current) return;
         if (e instanceof APIError && e.status === 401) {
@@ -196,7 +196,7 @@ export function useWorkspace() {
       }
       let ticket = "";
       try {
-        ticket = (await api<{ ticket: string }>("/ws-ticket")).ticket;
+        ticket = (await api<{ ticket: string }>("/ws-ticket", undefined, {}, 4500)).ticket;
       } catch {
         if (!alive || generation !== epoch.current) return;
         setConnection("polling");
@@ -209,14 +209,21 @@ export function useWorkspace() {
         setConnection("polling");
         return;
       }
-      const ws = new WebSocket(url);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        setConnection("polling");
+        scheduleReconnect();
+        return;
+      }
       socket = ws;
       socketFrameAt = Date.now();
       ws.onmessage = (e) => {
         if (!alive || socket !== ws) return;
         try {
           const d = JSON.parse(e.data);
-          if (d.type === "workspace" && accept(d)) {
+          if (d.type === "workspace" && (accept(d) || store.fromCurrentSource(d))) {
             socketFrameAt = Date.now();
             reconnectAttempt = 0;
             setConnection("live");
@@ -253,7 +260,7 @@ export function useWorkspace() {
         scheduleReconnect();
       }
       if (now - store.received > 1500) void poll();
-    }, 2000);
+    }, 1000);
     const balanceTimer = window.setInterval(funds, 20000);
     const visible = () => {
       if (!document.hidden) {

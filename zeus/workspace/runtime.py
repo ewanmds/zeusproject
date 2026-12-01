@@ -88,6 +88,7 @@ class Runtimes:
         self.root, self.store, self.accounts = Path(root), store, accounts
         self.factory = manager_factory
         self.items, self.locks, self.read_locks, self.cache = {}, {}, {}, {}
+        self.outcome_history = {}
         self.guard = threading.RLock()
         self.source = uuid.uuid4().hex
         self.revisions = {}
@@ -127,6 +128,7 @@ class Runtimes:
                     continue
                 self.items.pop(owner, None)
                 self.cache.pop(owner, None)
+                self.outcome_history.pop(owner, None)
                 self.revisions.pop(owner, None)
                 self.touched.pop(owner, None)
                 # Keep the (tiny) per-owner locks: a thread may already be
@@ -191,51 +193,8 @@ class Runtimes:
             outcome = manager.get_worldcup_stats()
             active = outcome.get('display_bots', [])
             active_groups = {r['session_id'] for r in active}
-            # All journals belong to this tenant. Aggregate archived rotations
-            # once by logical session, preserving each leg's final accounting.
-            groups = {}
-            for path, record in manager.outcome.records():
-                row = manager.outcome._entry(path, record, outcome_procs.get(record['session_id']))
-                group = row.get('config', {}).get('auto_group_id') or row['session_id']
-                groups.setdefault(group, []).append(row)
-            archived = []
-            for group, members in groups.items():
-                if group in active_groups: continue
-                row = dict(max(members, key=lambda b: b.get('started', 0)))
-                row['session_id'] = group
-                row['started'] = min(b.get('started', 0) for b in members)
-                complete = all(b.get('accounting_complete') and not b.get('stale') for b in members)
-                for field in ('volume_usd', 'net_pnl', 'fees', 'fills'):
-                    row[field] = sum(b.get(field) or 0 for b in members) if complete else None
-                    known = [b.get(field) for b in members
-                             if isinstance(b.get(field), (int, float))
-                             and math.isfinite(b.get(field))]
-                    # The Performance page needs the volume that is already
-                    # known even when one rotation leg is still incomplete.
-                    row[f'known_{field}'] = sum(known) if known else None
-                row['accounting_complete'] = complete
-                # Never hide an unconfirmed leg behind a newer confirmed one.
-                row['running'] = any(b.get('running') for b in members)
-                row['cleanup_confirmed'] = all(b.get('cleanup_confirmed') for b in members)
-                row['phase'] = ('draining' if any(b.get('phase') == 'draining' for b in members)
-                                else 'failed' if any(not b.get('cleanup_confirmed') for b in members)
-                                else row.get('phase'))
-                # Point the group card at the leg that actually blocks it, so
-                # the market and cleanup error shown to the user are the ones
-                # that still need reconciliation.
-                unresolved = [b for b in members if b.get('cleanup_confirmed') is not True]
-                if unresolved:
-                    blocker = max(unresolved, key=lambda b: b.get('started', 0))
-                    row['market'] = blocker.get('market') or row.get('market')
-                    row['market_name'] = blocker.get('market_name') or row.get('market_name')
-                    for field in ('error', 'cleanup_error', 'recovery_error',
-                                  'blocked_reason', 'stop_reason'):
-                        row[field] = blocker.get(field) or row.get(field)
-                row['exit_requested'] = any(b.get('exit_requested') or b.get('phase') == 'draining'
-                                            for b in members)
-                row['cost_per_1m'] = -row['net_pnl']*1e6/row['volume_usd'] if complete and row['volume_usd'] else None
-                archived.append(row)
-            sessions = [visible_session(b, 'outcome') for b in active+archived]
+            sessions = [visible_session(b, 'outcome') for b in active]
+            sessions.extend(self._outcome_history(owner, manager.outcome, outcome_procs, active_groups))
             grid = manager.get_grid_stats()
             attached_grid = {Path(i['safety_file']).stem for i in grid_procs.values() if i.get('safety_file')}
             for b in grid.get('bots', []):
@@ -284,6 +243,75 @@ class Runtimes:
                       'sessions': sessions, 'metrics': metrics}
             self.cache[owner] = (time.monotonic(), result)
             return result
+
+    def _outcome_history(self, owner, outcome, procs, active_groups):
+        groups = {}
+        for path, record in outcome.records():
+            group = (record.get('config') or {}).get('auto_group_id') or record['session_id']
+            if group not in active_groups:
+                groups.setdefault(group, []).append((path, record))
+        cached = self.outcome_history.get(owner, {})
+        next_cache, rows = {}, []
+        for group, records in groups.items():
+            # Active groups are already projected by status(). A confirmed
+            # archive only needs rebuilding when its journal or stats change.
+            version = tuple(self._archive_version(r) for _, r in records)
+            previous = cached.get(group)
+            if previous is not None and previous[0] == version:
+                row = previous[1]
+            else:
+                members = [outcome._entry(p, r, procs.get(r['session_id'])) for p, r in records]
+                row = self._outcome_history_row(group, members)
+            if row['cleanup_confirmed'] and all(version):
+                next_cache[group] = (version, row)
+            rows.append(row)
+        self.outcome_history[owner] = next_cache
+        return rows
+
+    @staticmethod
+    def _archive_version(record):
+        stats_file = record.get('stats_file')
+        if record.get('cleanup_confirmed') is not True:
+            return None
+        if not stats_file:
+            return (record, None, None)
+        try:
+            stats = os.stat(stats_file)
+        except FileNotFoundError:
+            return (record, None, None)
+        except OSError:
+            return None
+        return (record, stats.st_mtime_ns, stats.st_size)
+
+    @staticmethod
+    def _outcome_history_row(group, members):
+        row = dict(max(members, key=lambda b: b.get('started', 0)))
+        row['session_id'] = group
+        row['started'] = min(b.get('started', 0) for b in members)
+        complete = all(b.get('accounting_complete') and not b.get('stale') for b in members)
+        for field in ('volume_usd', 'net_pnl', 'fees', 'fills'):
+            row[field] = sum(b.get(field) or 0 for b in members) if complete else None
+            known = [b.get(field) for b in members
+                     if isinstance(b.get(field), (int, float)) and math.isfinite(b.get(field))]
+            row[f'known_{field}'] = sum(known) if known else None
+        row['accounting_complete'] = complete
+        row['running'] = any(b.get('running') for b in members)
+        unresolved = [b for b in members if b.get('cleanup_confirmed') is not True]
+        row['cleanup_confirmed'] = not unresolved
+        row['phase'] = ('draining' if any(b.get('phase') == 'draining' for b in members)
+                        else 'failed' if unresolved else row.get('phase'))
+        if unresolved:
+            # Keep the market and error of the leg that blocks reconciliation.
+            blocker = max(unresolved, key=lambda b: b.get('started', 0))
+            row['market'] = blocker.get('market') or row.get('market')
+            row['market_name'] = blocker.get('market_name') or row.get('market_name')
+            for field in ('error', 'cleanup_error', 'recovery_error',
+                          'blocked_reason', 'stop_reason'):
+                row[field] = blocker.get(field) or row.get(field)
+        row['exit_requested'] = any(b.get('exit_requested') or b.get('phase') == 'draining'
+                                    for b in members)
+        row['cost_per_1m'] = -row['net_pnl']*1e6/row['volume_usd'] if complete and row['volume_usd'] else None
+        return visible_session(row, 'outcome')
 
     @staticmethod
     def metrics(rows):
