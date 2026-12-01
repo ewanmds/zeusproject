@@ -873,9 +873,13 @@ class HyperliquidSpreadBot:
                 requested_at = 0.0
             st.drain_started_at = (min(now, requested_at)
                                    if requested_at > 0 else now)
-        if now - st.drain_started_at < self.cfg.rotation_taker_after_sec:
+        started = st.drain_started_at
+        exit_started = float(getattr(self, "exit_started", 0.0) or 0.0)
+        if exit_started > 0:
+            started = min(started, exit_started)
+        drain_age = now - started
+        if drain_age < self.cfg.rotation_taker_after_sec:
             return False
-        drain_age = now - st.drain_started_at
         forced = drain_age >= self.cfg.rotation_taker_force_after_sec
         max_spread = (self.cfg.rotation_taker_force_max_spread_bps if forced
                       else self.cfg.rotation_taker_max_spread_bps)
@@ -911,13 +915,18 @@ class HyperliquidSpreadBot:
                 st.last_action = "rotation maker: taker cooldown"
                 return False
             self.cancel_all("rotation taker", [st.spec.symbol])
-            # A cancel can race a last fill. Confirm the balance before sizing
-            # the IOC so the sell can never exceed the settled inventory.
-            st.reconcile_required = True
             st.rotation_taker_retry_at = now + max(
                 15.0, 2.0 * self.cfg.rotation_taker_after_sec)
-            st.last_action = "rotation taker: pulling quotes before the IOC sell"
-            return True
+            if st.reconcile_required or st.bid_oid or st.ask_oid:
+                # The cancel was ambiguous or did not clear the book: reconcile
+                # before sending a sell which could exceed the settled balance.
+                st.reconcile_required = True
+                st.last_action = "rotation taker: pulling quotes before the IOC sell"
+                return True
+            # Confirmed cancel: the inventory is free. Submit the IOC in this
+            # same pass instead of letting the maker loop re-post the ask at
+            # the same price while the taker waits for a sync.
+            st.pending_until = 0.0
         if st.reconcile_required:
             if now >= max(st.pending_until, getattr(self, "account_retry_at", 0.0)):
                 # A fill marked the account stale. Refresh immediately instead

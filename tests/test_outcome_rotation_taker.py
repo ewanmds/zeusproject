@@ -83,6 +83,28 @@ class RotationTakerExitTests(unittest.TestCase):
         self.bot.cancel_all.assert_called_once_with("rotation taker", ["#101"])
         self.exchange.order.assert_not_called()
 
+    def test_confirmed_cancel_sells_immediately(self):
+        st = self.state()
+        st.ask_oid = 7
+
+        def cancel(*_args):
+            st.ask_oid = None
+            st.bid_oid = None
+
+        self.bot.cancel_all = Mock(side_effect=cancel)
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        self.bot.cancel_all.assert_called_once()
+        self.exchange.order.assert_called_once()
+        self.assertEqual(self.exchange.order.call_args.kwargs["sz"], 40.0)
+
+    def test_exit_started_keeps_forced_exit_age(self):
+        st = self.state(bid=.50, ask=.501, drain_age=0.0)
+        st.drain_started_at = time.time()
+        self.bot.exit_started = time.time() - 200
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        self.assertEqual(self.exchange.order.call_args.kwargs["limit_px"], .4995)
+        self.assertIn("forced", st.last_action)
+
     def test_thin_bid_depth_keeps_the_exit_ask(self):
         st = self.state()
         st.book_bids = [(.5, 5.0)]
