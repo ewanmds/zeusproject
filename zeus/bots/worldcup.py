@@ -320,17 +320,14 @@ class BotConfig:
     inventory_stop_bps: float = 200.0
     inventory_drain_timeout_sec: float = 90.0
     inventory_exit_slippage_bps: float = 50.0
-    # A low-fill Auto rotation may cross the spread once the passive drain
-    # has had a fair chance and the book is tight. The default is one displayed
-    # tick (0.003% at typical outcome prices); wider books stay maker-only.
-    rotation_taker_after_sec: float = 12.0
+    # Auto rotation stays maker-only during the first ten minutes. The taker
+    # below is the hard deadline; it never fires earlier on a wide book.
+    rotation_taker_after_sec: float = 600.0
     rotation_taker_max_spread_bps: float = 0.3
     rotation_taker_slippage_bps: float = 0.0
-    # A drain that finds no counterparty for minutes must not block the
-    # logical session forever. The forced assist never widens the spread:
-    # crossing a wide book is a PnL loss, so a maker exit keeps priority until
-    # the touch is tight again.
-    rotation_taker_force_after_sec: float = 120.0
+    # Legacy soft-force window; kept at the same ten-minute deadline so a
+    # rotation cannot cross a wide spread earlier.
+    rotation_taker_force_after_sec: float = 600.0
     rotation_taker_force_max_spread_bps: float = 0.3
     rotation_taker_force_slippage_bps: float = 0.0
     # A drain that never finds a tight book must not block the logical session
@@ -1016,9 +1013,16 @@ class HyperliquidSpreadBot:
         if (not self.cfg.worldcup or not self.cfg.live or not self.running
                 or self.safety.stopped.is_set() or self.safety.phase != "running"):
             return False
-        intent = self._rotation_taker_intent()
-        if not intent:
+        rotation_intent = self._rotation_taker_intent()
+        risk_reason = str(getattr(self, "exit_reason", "") or "")
+        risk_exit = risk_reason.lower().startswith("inventory stop")
+        if not rotation_intent and not risk_exit:
             return False
+        intent = rotation_intent
+        if not intent:
+            intent = {"requested_at": getattr(self, "exit_started", 0.0),
+                      "reason": risk_reason}
+        risk = not rotation_intent
         now = time.time() if now is None else now
         if st.position < 1.0:
             st.drain_started_at = 0.0
@@ -1049,9 +1053,13 @@ class HyperliquidSpreadBot:
         if exit_started > 0:
             started = min(started, exit_started)
         drain_age = now - started
-        if drain_age < self.cfg.rotation_taker_after_sec:
+        if risk:
+            risk_started = float(getattr(self, "exit_started", 0.0) or 0.0)
+            if not risk_started or now - risk_started < 5.0:
+                return False
+        if drain_age < self.cfg.rotation_taker_after_sec and not risk:
             return False
-        hard = drain_age >= self.cfg.rotation_taker_hard_after_sec
+        hard = risk or drain_age >= self.cfg.rotation_taker_hard_after_sec
         forced = (not hard) and drain_age >= self.cfg.rotation_taker_force_after_sec
         if hard:
             # Ten-minute safety valve: the spread gate is irrelevant for a
@@ -1074,11 +1082,15 @@ class HyperliquidSpreadBot:
             st.last_action = "rotation taker: residual below one lot"
             return False
         if qty * st.bid < EXCHANGE_MIN_ORDER_USD:
+            if risk:
+                st.last_action = "inventory stop: residual below the venue minimum"
+                return False
             # A partial ask fill can leave less than the venue minimum. Sellable
             # dust is not allowed to survive a rotation: buy the minimum lot,
             # then let the next pass sell the combined position at the bid.
             return self.maybe_rotation_dust_topup(st, now)
-        slip_bps = (self.cfg.rotation_taker_hard_slippage_bps if hard else
+        slip_bps = (self.cfg.inventory_exit_slippage_bps if risk else
+                    self.cfg.rotation_taker_hard_slippage_bps if hard else
                     self.cfg.rotation_taker_force_slippage_bps if forced else
                     self.cfg.rotation_taker_slippage_bps)
         min_px = st.bid * (1.0 - max(0.0, slip_bps) / 10_000.0)
@@ -1138,7 +1150,8 @@ class HyperliquidSpreadBot:
         st.pending_until = now + 1.0
         st.last_action = (f"rotation taker: selling {qty:g} @ {px:g} "
                           f"(spread {st.spread_bps:.1f}bps"
-                          + (", hard timeout" if hard else
+                          + (", inventory stop" if risk else
+                             ", hard timeout" if hard else
                              ", forced" if forced else "") + ")")
         try:
             with self.safety.rotation_close_scope():

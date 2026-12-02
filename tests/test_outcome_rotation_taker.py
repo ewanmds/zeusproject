@@ -26,6 +26,9 @@ class RotationTakerExitTests(unittest.TestCase):
                 {"filled": {"totalSz": "40.0", "avgPx": "0.5", "oid": 99}}]}}})
         self.bot = make_bot()
         self.bot.cfg.rotation_file = str(self.drain)
+        # Keep the fast-taker unit cases explicit; production defaults to 600 s.
+        self.bot.cfg.rotation_taker_after_sec = 12.0
+        self.bot.cfg.rotation_taker_force_after_sec = 120.0
         self.bot.running = True
         self.bot.safety = SafetyLatch(strict_maker_spot=True,
                                        opening_allowed=lambda: False)
@@ -253,6 +256,29 @@ class RotationTakerExitTests(unittest.TestCase):
         self.exchange.order.assert_not_called()
         self.assertIn("spread", st.last_action)
 
+    def test_inventory_stop_uses_a_bounded_taker_after_five_seconds(self):
+        self.drain.write_text(json.dumps({
+            "requested_at": time.time() - 20,
+            "reason": "inventory stop 250bps >= 200bps"}), encoding="utf-8")
+        st = self.state(bid=.50, ask=.52, drain_age=20.0)
+        self.bot.exit_reason = "inventory stop 250bps >= 200bps"
+        self.bot.exit_started = time.time() - 20
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        order = self.exchange.order.call_args.kwargs
+        self.assertFalse(order["is_buy"])
+        self.assertEqual(order["limit_px"], .4975)
+        self.assertIn("inventory stop", st.last_action)
+
+    def test_inventory_stop_waits_five_seconds_before_the_taker(self):
+        self.drain.write_text(json.dumps({
+            "requested_at": time.time() - 2,
+            "reason": "inventory stop 250bps >= 200bps"}), encoding="utf-8")
+        st = self.state(bid=.50, ask=.52, drain_age=2.0)
+        self.bot.exit_reason = "inventory stop 250bps >= 200bps"
+        self.bot.exit_started = time.time() - 2
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
+
     def test_forced_taker_can_use_the_whole_bid_depth(self):
         st = self.state(bid=.50, ask=.50001, drain_age=400.0)
         st.book_bids = [(.50, 5.0), (.5, 40.0)]
@@ -335,10 +361,10 @@ class RotationTakerConfigTests(unittest.TestCase):
     def test_defaults_and_bounded_overrides(self):
         cfg = build_config({"market": "#101", "order_size_usd": 15,
                             "max_position_usd": 200}, None)
-        self.assertEqual(cfg.rotation_taker_after_sec, 12.0)
+        self.assertEqual(cfg.rotation_taker_after_sec, 600.0)
         self.assertEqual(cfg.rotation_taker_max_spread_bps, 0.3)
         self.assertEqual(cfg.rotation_taker_slippage_bps, 0.0)
-        self.assertEqual(cfg.rotation_taker_force_after_sec, 120.0)
+        self.assertEqual(cfg.rotation_taker_force_after_sec, 600.0)
         self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 0.3)
         self.assertEqual(cfg.rotation_taker_force_slippage_bps, 0.0)
         self.assertEqual(cfg.rotation_taker_hard_after_sec, 600.0)
