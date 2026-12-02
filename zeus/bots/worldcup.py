@@ -921,6 +921,10 @@ class HyperliquidSpreadBot:
             return False
         depth = sum(float(sz) for px, sz in st.book_asks
                     if float(px) <= buy_px + 1e-12)
+        if st.ask_oid:
+            # Our own exit ask will be cancelled before the IOC buy; it is not
+            # counterparty liquidity.
+            depth = max(0.0, depth - float(st.ask_quantity))
         if depth + 1e-9 < buy_qty:
             st.last_action = f"rotation dust: ask depth {depth:g} < {buy_qty:g}"
             return False
