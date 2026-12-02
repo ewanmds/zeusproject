@@ -454,7 +454,7 @@ export function SessionsView({
                               <>
                                 {" · résidu "}
                                 {s.unsellable_qty} token(s) ({usd(s.dust_usd)})
-                                sous le minimum $10 : top-up avant vente
+                                sous le minimum $10 : aucun ordre possible
                               </>
                             )}
                         </p>

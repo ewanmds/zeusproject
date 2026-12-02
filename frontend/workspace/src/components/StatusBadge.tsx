@@ -51,6 +51,8 @@ export function sessionStatus(
   if (makerExit && session.running) {
     if (session.state === "Ask working")
       return { tone: "maintenance", label: "Ask" };
+    if (session.state === "Residual dust")
+      return { tone: "degraded", label: "Résidu" };
     // "Draining inventory" only says the worker wants to exit. It does not
     // prove a sell order exists: a residual below the venue minimum cannot be
     // posted at all. Read the live quote so the badge never claims a sale
@@ -63,7 +65,7 @@ export function sessionStatus(
     );
     if (askWorking) return { tone: "maintenance", label: "Vente" };
     if ((session.unsellable_qty ?? 0) > 0 || (session.dust_usd ?? 0) > 0)
-      return { tone: "degraded", label: "Nettoyage" };
+      return { tone: "degraded", label: "Résidu" };
     return { tone: "maintenance", label: "Attente vente" };
   }
   if (session.running)

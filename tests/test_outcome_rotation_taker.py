@@ -26,7 +26,7 @@ class RotationTakerExitTests(unittest.TestCase):
                 {"filled": {"totalSz": "40.0", "avgPx": "0.5", "oid": 99}}]}}})
         self.bot = make_bot()
         self.bot.cfg.rotation_file = str(self.drain)
-        # Keep the fast-taker unit cases explicit; production defaults to 600 s.
+        # Keep the fast-taker unit cases explicit; production also starts at 12 s.
         self.bot.cfg.rotation_taker_after_sec = 12.0
         self.bot.cfg.rotation_taker_force_after_sec = 120.0
         self.bot.running = True
@@ -151,6 +151,16 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertTrue(self.bot.safety.rotation_topup_requested)
         self.assertEqual(st.position, 25.0)
         self.assertIn("topping up", st.last_action)
+
+    def test_residual_below_the_minimum_reports_residue_not_a_sale(self):
+        st = self.state(position=6)
+        state, reason = self.bot.execution_status(st)
+        self.assertEqual(state, "Residual dust")
+        self.assertIn("aucun ordre possible", reason)
+
+    def test_a_full_lot_still_reports_the_drain(self):
+        st = self.state(position=40)
+        self.assertEqual(self.bot.execution_status(st)[0], "Draining inventory")
 
     def test_topup_then_the_next_pass_sells_the_whole_lot(self):
         st = self.state(position=5)
@@ -360,7 +370,7 @@ class RotationTakerConfigTests(unittest.TestCase):
     def test_defaults_and_bounded_overrides(self):
         cfg = build_config({"market": "#101", "order_size_usd": 15,
                             "max_position_usd": 200}, None)
-        self.assertEqual(cfg.rotation_taker_after_sec, 600.0)
+        self.assertEqual(cfg.rotation_taker_after_sec, 12.0)
         self.assertEqual(cfg.rotation_taker_max_spread_bps, 0.3)
         self.assertEqual(cfg.rotation_taker_slippage_bps, 0.0)
         self.assertEqual(cfg.rotation_taker_force_after_sec, 600.0)

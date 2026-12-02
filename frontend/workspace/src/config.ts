@@ -69,6 +69,7 @@ export const stateText: Record<string, string> = {
   "Dust cap": "Nettoyage",
   "Inventory stop": "En cours",
   "Draining inventory": "Vente",
+  "Residual dust": "Résidu",
   "Exit pending": "Vente",
   "Maker exit pending": "Vente",
   "Building inventory": "En cours",

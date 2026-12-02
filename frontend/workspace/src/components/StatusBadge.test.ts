@@ -37,7 +37,21 @@ describe("session status evidence", () => {
     expect(sessionStatus({ ...active, stop_reason: "old low executed $/min" }, false))
       .toEqual({ tone: "online", label: "Bid" });
   });
-  it("shows cleaning instead of a sale for unsellable dust", () => {
+  it("trusts the worker when it reports a residual instead of a sale", () => {
+    expect(
+      sessionStatus(
+        {
+          ...active,
+          phase: "draining",
+          exit_requested: true,
+          state: "Residual dust",
+          quotes: [],
+        },
+        false,
+      ),
+    ).toEqual({ tone: "degraded", label: "Résidu" });
+  });
+  it("shows a residue instead of a sale for unsellable dust", () => {
     expect(
       sessionStatus(
         {
@@ -50,7 +64,7 @@ describe("session status evidence", () => {
         },
         false,
       ),
-    ).toEqual({ tone: "degraded", label: "Nettoyage" });
+    ).toEqual({ tone: "degraded", label: "Résidu" });
   });
   it("waits for a sale when no ask is working and nothing is dust", () => {
     expect(

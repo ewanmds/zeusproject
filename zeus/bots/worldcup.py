@@ -320,9 +320,9 @@ class BotConfig:
     inventory_stop_bps: float = 200.0
     inventory_drain_timeout_sec: float = 90.0
     inventory_exit_slippage_bps: float = 50.0
-    # Auto rotation stays maker-only during the first ten minutes. The taker
-    # below is the hard deadline; it never fires earlier on a wide book.
-    rotation_taker_after_sec: float = 600.0
+    # A rotation crosses a one-tick book after 12s, like the November build.
+    # A wider book stays maker-only until the hard deadline below.
+    rotation_taker_after_sec: float = 12.0
     rotation_taker_max_spread_bps: float = 0.3
     rotation_taker_slippage_bps: float = 0.0
     # Legacy soft-force window; kept at the same ten-minute deadline so a
@@ -3402,6 +3402,14 @@ class HyperliquidSpreadBot:
             waited = time.time() - started if started else 0.0
             if waited > self.cfg.inventory_drain_timeout_sec:
                 reason += " (sortie en attente %.0f s, aucune contrepartie)" % waited
+            # The worker may want to sell without any ask existing: a residue
+            # below the venue minimum cannot be posted at all. Report that
+            # instead of claiming a live sale.
+            dust = self.residual_dust(st)
+            if dust is not None and not st.ask_oid:
+                qty = int(math.floor(float(st.position)))
+                return ("Residual dust",
+                        "résidu %d token(s) sous le minimum $10 : aucun ordre possible" % qty)
             return "Draining inventory", reason
         if st.inventory_stop_until > time.time():
             return "Inventory stop", st.last_action
