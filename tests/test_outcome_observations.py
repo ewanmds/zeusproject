@@ -139,7 +139,7 @@ class ObservationsTests(unittest.TestCase):
         # delivered this unchanged book 20 s ago on the current connection.
         book = {'time': int((NOW-90)*1000),
                 'levels': [[{'px': '.5', 'sz': '1000'}],
-                           [{'px': '.5005', 'sz': '1000'}]]}
+                           [{'px': '.5001', 'sz': '1000'}]]}
         scan.generation = 3
         scan.connected = True
         scan.book_received['#101'] = NOW-20

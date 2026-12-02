@@ -23,7 +23,7 @@ class ModerateFlowTests(unittest.TestCase):
         scan.history['#101'].extend(trades() if history is None else history)
         return scan
 
-    def book(self, *, bid='.5', ask='.5005', quantity='1000', at=NOW):
+    def book(self, *, bid='.5', ask='.5001', quantity='1000', at=NOW):
         return dict(time=at*1000, levels=[[dict(px=bid, sz=quantity)], [dict(px=ask, sz=quantity)]])
 
     def run_scan(self, scan, *, book=None, order_usd=110, spread_bps=10):

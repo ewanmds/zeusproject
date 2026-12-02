@@ -543,14 +543,11 @@ class OutcomeSupervisor:
             busy = {b["market"] for b in self.status()["bots"]
                     if b.get("running") or not b.get("cleanup_confirmed")}
             selection = next((r for r in snapshot["candidates"] if r["market"] not in busy
-                              and r.get("fees_covered") is not False
                               and self.rotation.candidate_allowed(rotation_group, r["market"])), None)
             if not snapshot["ready"]:
                 raise ValueError(snapshot.get('reason') or snapshot.get('error')
                                  or "No eligible recent two-way flow within the spread and depth limits. Wait for observation.")
             if selection is None:
-                if snapshot["candidates"]:
-                    raise ValueError("Aucun marché avec frais couverts : le spread ne couvre pas les frais. Attente d'une meilleure opportunité.")
                 raise ValueError("Tous les marchés éligibles sont déjà occupés par une session")
             selected = selection["market"]
         if not selected or selected.upper() == "ALL":

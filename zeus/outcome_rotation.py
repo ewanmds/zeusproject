@@ -506,7 +506,6 @@ class OutcomeRotation:
         ranked = sorted(snapshot["candidates"],
                         key=lambda r: candidate_rank(r, results, now))
         top = next((r for r in ranked if r["market"] not in busy
-                    and r.get("fees_covered") is not False
                     and r["market"] != current["market"]
                     and self.candidate_allowed(group_id, r["market"], now)), None)
         current_candidate = next(

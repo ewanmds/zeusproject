@@ -476,11 +476,6 @@ class OutcomeFlowScanner:
     def snapshot(self, side="no", order_usd=50, max_spread_bps=10, *, account=None):
         from zeus.outcome_costs import maker_profile
         base_rate = maker_profile(account)
-        if base_rate is None and account:
-            # A missing/expired account fee profile must not hide a
-            # fee-negative market. Use the conservative public spot tier
-            # instead of admitting a one-tick spread.
-            base_rate = 0.0004
         # Share concurrent previews/rotation scans without extending freshness.
         with self.snapshot_lock:
             now = time.time()
@@ -511,8 +506,6 @@ class OutcomeFlowScanner:
         now = time.time()
         suffix = '0' if side == 'yes' else '1'
         base_rate = maker_profile(account)
-        if base_rate is None and account:
-            base_rate = 0.0004
         with self.lock:
             rows = list(self.rows.values())
             history = {coin: list(values) for coin, values in self.history.items() if coin.endswith(suffix)}
@@ -810,12 +803,9 @@ class OutcomeFlowScanner:
                                 fees_covered=None, cost_status='unavailable')
                     cost_unavailable += 1
                 else:
-                    if item['fees_covered'] is False:
-                        # Volume alone is not an edge: a one-tick spread that
-                        # does not cover the closing fee loses money on every
-                        # round trip. Keep it out of Auto/rotation selection.
-                        fees_not_covered += 1
-                        continue
+                    fees_not_covered += not item['fees_covered']
+                # Cost is informational in volume mode. Neither a negative
+                # estimate nor unavailable fee metadata rejects eligible flow.
                 item["score"] /= (1+max(wait_buy, wait_sell)/60)*(1+spread/10)
                 candidates.append(item)
             except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
@@ -848,8 +838,6 @@ class OutcomeFlowScanner:
             if rejected_spread:
                 parts.append("%d spread(s) > %g bps (min observé %g bps)"
                              % (rejected_spread, max_spread_bps, round(widest_spread, 2)))
-            if fees_not_covered:
-                parts.append("%d marché(s) sans couverture des frais" % fees_not_covered)
             if not parts and skipped_events:
                 parts.append("%d marché(s) sans flux récent" % skipped_events)
             reason = ("Aucun candidat: " + "; ".join(parts)) if parts else \
@@ -857,7 +845,7 @@ class OutcomeFlowScanner:
         return {**status, "ready": bool(candidates), "warming_up": False, "candidates": candidates,
                 "reason": reason,
                 "fees_not_covered": fees_not_covered, "cost_unavailable": cost_unavailable,
-                "cost_policy": "fees_required",
+                "cost_policy": "informational",
                 "order_usd": order_usd, "max_spread_bps": max_spread_bps,
                 "min_depth_usd": order_usd,
                 "updated_at": completed, "ranking": "volume_usd_1m",
