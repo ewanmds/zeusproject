@@ -333,6 +333,11 @@ class BotConfig:
     rotation_taker_force_after_sec: float = 120.0
     rotation_taker_force_max_spread_bps: float = 0.3
     rotation_taker_force_slippage_bps: float = 0.0
+    # A drain that never finds a tight book must not block the logical session
+    # for hours. After this hard deadline, cross the available bids with a
+    # bounded slippage and rotate. This is the 10-minute safety valve.
+    rotation_taker_hard_after_sec: float = 600.0
+    rotation_taker_hard_slippage_bps: float = 25.0
     account_reconcile_sec: float = 20.0
     max_dust_positions: int = 6
     max_dust_usd: float = 50.0
@@ -896,16 +901,23 @@ class HyperliquidSpreadBot:
         if exit_started > 0:
             started = min(started, exit_started)
         drain_age = now - started
-        forced = drain_age >= self.cfg.rotation_taker_force_after_sec
-        max_spread = (self.cfg.rotation_taker_force_max_spread_bps if forced
-                      else self.cfg.rotation_taker_max_spread_bps)
-        if not math.isfinite(st.spread_bps) or st.spread_bps > max_spread:
+        hard = drain_age >= self.cfg.rotation_taker_hard_after_sec
+        forced = (not hard) and drain_age >= self.cfg.rotation_taker_force_after_sec
+        if hard:
+            max_spread = None
+        else:
+            max_spread = (self.cfg.rotation_taker_force_max_spread_bps if forced
+                          else self.cfg.rotation_taker_max_spread_bps)
+        if (max_spread is not None
+                and (not math.isfinite(st.spread_bps)
+                     or st.spread_bps > max_spread)):
             st.last_action = (
                 f"rotation dust: spread {st.spread_bps:.1f}bps > "
                 f"{max_spread:.1f}bps" + (" (forced exit)" if forced else ""))
             return False
-        slip_bps = (self.cfg.rotation_taker_force_slippage_bps if forced
-                    else self.cfg.rotation_taker_slippage_bps)
+        slip_bps = (self.cfg.rotation_taker_hard_slippage_bps if hard else
+                    self.cfg.rotation_taker_force_slippage_bps if forced else
+                    self.cfg.rotation_taker_slippage_bps)
         buy_px = round_outcome_buy_px(st.ask * (1.0 + max(0.0, slip_bps) / 10_000.0))
         # A top-up is itself a venue-minimum order. Buying more than the
         # shortfall is deliberate: it guarantees the combined lot can be sold.
@@ -916,19 +928,20 @@ class HyperliquidSpreadBot:
         if buy_qty * buy_px < EXCHANGE_MIN_ORDER_USD:
             st.last_action = "rotation dust: top-up would be below the venue minimum"
             return False
-        if (not st.book_asks
-                or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
-            st.last_action = "rotation dust: ask depth unknown"
-            return False
-        depth = sum(float(sz) for px, sz in st.book_asks
-                    if float(px) <= buy_px + 1e-12)
-        if st.ask_oid:
-            # Our own exit ask will be cancelled before the IOC buy; it is not
-            # counterparty liquidity.
-            depth = max(0.0, depth - float(st.ask_quantity))
-        if depth + 1e-9 < buy_qty:
-            st.last_action = f"rotation dust: ask depth {depth:g} < {buy_qty:g}"
-            return False
+        if not hard:
+            if (not st.book_asks
+                    or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
+                st.last_action = "rotation dust: ask depth unknown"
+                return False
+            depth = sum(float(sz) for px, sz in st.book_asks
+                        if float(px) <= buy_px + 1e-12)
+            if st.ask_oid:
+                # Our own exit ask will be cancelled before the IOC buy; it is
+                # not counterparty liquidity.
+                depth = max(0.0, depth - float(st.ask_quantity))
+            if depth + 1e-9 < buy_qty:
+                st.last_action = f"rotation dust: ask depth {depth:g} < {buy_qty:g}"
+                return False
         reserved = self.funds.reserved_usdc() if getattr(self, "funds", None) else 0.0
         free = max(0.0, getattr(self, "available_usdc", 0.0) - reserved)
         if st.bid_oid:
@@ -1038,11 +1051,20 @@ class HyperliquidSpreadBot:
         drain_age = now - started
         if drain_age < self.cfg.rotation_taker_after_sec:
             return False
-        forced = drain_age >= self.cfg.rotation_taker_force_after_sec
-        max_spread = (self.cfg.rotation_taker_force_max_spread_bps if forced
-                      else self.cfg.rotation_taker_max_spread_bps)
-        if (not math.isfinite(st.spread_bps)
-                or st.spread_bps > max_spread):
+        hard = drain_age >= self.cfg.rotation_taker_hard_after_sec
+        forced = (not hard) and drain_age >= self.cfg.rotation_taker_force_after_sec
+        if hard:
+            # Ten-minute safety valve: the spread gate is irrelevant for a
+            # sell anchored to the best bid. Cross whatever bid liquidity is
+            # available within the hard slippage budget and let the next pass
+            # repeat if the fill was partial.
+            max_spread = None
+        else:
+            max_spread = (self.cfg.rotation_taker_force_max_spread_bps if forced
+                          else self.cfg.rotation_taker_max_spread_bps)
+        if (max_spread is not None
+                and (not math.isfinite(st.spread_bps)
+                     or st.spread_bps > max_spread)):
             st.last_action = (
                 f"rotation maker: spread {st.spread_bps:.1f}bps > "
                 f"{max_spread:.1f}bps" + (" (forced exit)" if forced else ""))
@@ -1056,23 +1078,25 @@ class HyperliquidSpreadBot:
             # dust is not allowed to survive a rotation: buy the minimum lot,
             # then let the next pass sell the combined position at the bid.
             return self.maybe_rotation_dust_topup(st, now)
-        slip_bps = (self.cfg.rotation_taker_force_slippage_bps if forced
-                    else self.cfg.rotation_taker_slippage_bps)
+        slip_bps = (self.cfg.rotation_taker_hard_slippage_bps if hard else
+                    self.cfg.rotation_taker_force_slippage_bps if forced else
+                    self.cfg.rotation_taker_slippage_bps)
         min_px = st.bid * (1.0 - max(0.0, slip_bps) / 10_000.0)
-        # The IOC must be able to fill the whole lot within the allowed
-        # slippage. A thin touch would only fill a part, then the cancelled ask
-        # would be re-posted and the same cycle would repeat at the same price.
-        if (not st.book_bids
-                or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
-            st.last_action = "rotation maker: bid depth unknown"
-            return False
-        depth = sum(float(sz) for px, sz in st.book_bids
-                    if float(px) >= min_px - 1e-12)
-        if st.bid_oid:
-            depth = max(0.0, depth - float(st.bid_quantity))
-        if depth + 1e-9 < qty:
-            st.last_action = f"rotation maker: bid depth {depth:g} < {qty:g}"
-            return False
+        if not hard:
+            # The IOC must be able to fill the whole lot within the allowed
+            # slippage. A thin touch would only fill a part, then the cancelled
+            # ask would be re-posted and the same cycle would repeat.
+            if (not st.book_bids
+                    or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
+                st.last_action = "rotation maker: bid depth unknown"
+                return False
+            depth = sum(float(sz) for px, sz in st.book_bids
+                        if float(px) >= min_px - 1e-12)
+            if st.bid_oid:
+                depth = max(0.0, depth - float(st.bid_quantity))
+            if depth + 1e-9 < qty:
+                st.last_action = f"rotation maker: bid depth {depth:g} < {qty:g}"
+                return False
         if st.bid_oid or st.ask_oid:
             if now < st.rotation_taker_retry_at:
                 st.last_action = "rotation maker: taker cooldown"
@@ -1114,7 +1138,8 @@ class HyperliquidSpreadBot:
         st.pending_until = now + 1.0
         st.last_action = (f"rotation taker: selling {qty:g} @ {px:g} "
                           f"(spread {st.spread_bps:.1f}bps"
-                          + (", forced" if forced else "") + ")")
+                          + (", hard timeout" if hard else
+                             ", forced" if forced else "") + ")")
         try:
             with self.safety.rotation_close_scope():
                 result = self._submit_order(

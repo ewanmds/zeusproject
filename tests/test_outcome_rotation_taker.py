@@ -231,6 +231,28 @@ class RotationTakerExitTests(unittest.TestCase):
         self.exchange.order.assert_not_called()
         self.assertIn("spread", st.last_action)
 
+    def test_hard_timeout_sells_even_with_a_wide_spread(self):
+        st = self.state(bid=.50, ask=.52, drain_age=700.0)
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        order = self.exchange.order.call_args.kwargs
+        self.assertFalse(order["is_buy"])
+        self.assertEqual(order["sz"], 40.0)
+        self.assertEqual(order["limit_px"], .49875)
+        self.assertIn("hard timeout", st.last_action)
+
+    def test_hard_timeout_accepts_partial_bid_depth(self):
+        st = self.state(bid=.50, ask=.52, drain_age=700.0)
+        st.book_bids = [(.50, 5.0)]
+        st.book_depth_ts = time.time()
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        self.assertEqual(self.exchange.order.call_args.kwargs["sz"], 40.0)
+
+    def test_hard_timeout_is_not_used_before_ten_minutes(self):
+        st = self.state(bid=.50, ask=.52, drain_age=599.0)
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
+        self.assertIn("spread", st.last_action)
+
     def test_forced_taker_can_use_the_whole_bid_depth(self):
         st = self.state(bid=.50, ask=.50001, drain_age=400.0)
         st.book_bids = [(.50, 5.0), (.5, 40.0)]
@@ -319,6 +341,8 @@ class RotationTakerConfigTests(unittest.TestCase):
         self.assertEqual(cfg.rotation_taker_force_after_sec, 120.0)
         self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 0.3)
         self.assertEqual(cfg.rotation_taker_force_slippage_bps, 0.0)
+        self.assertEqual(cfg.rotation_taker_hard_after_sec, 600.0)
+        self.assertEqual(cfg.rotation_taker_hard_slippage_bps, 25.0)
         self.assertEqual(cfg.max_dust_positions, 6)
         self.assertEqual(cfg.max_dust_usd, 50.0)
         cfg = build_config({"market": "#101", "order_size_usd": 15,
@@ -327,12 +351,16 @@ class RotationTakerConfigTests(unittest.TestCase):
                             "rotation_taker_max_spread_bps": 500,
                             "rotation_taker_force_after_sec": 1,
                             "rotation_taker_force_max_spread_bps": 500,
-                            "rotation_taker_force_slippage_bps": 500}, None)
+                            "rotation_taker_force_slippage_bps": 500,
+                            "rotation_taker_hard_after_sec": 1,
+                            "rotation_taker_hard_slippage_bps": 500}, None)
         self.assertEqual(cfg.rotation_taker_after_sec, 3.0)
         self.assertEqual(cfg.rotation_taker_max_spread_bps, 100.0)
         self.assertEqual(cfg.rotation_taker_force_after_sec, 60.0)
         self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 1.0)
         self.assertEqual(cfg.rotation_taker_force_slippage_bps, 5.0)
+        self.assertEqual(cfg.rotation_taker_hard_after_sec, 60.0)
+        self.assertEqual(cfg.rotation_taker_hard_slippage_bps, 100.0)
         with patch.dict(os.environ, {"OUTCOME_ROTATION_TAKER_AFTER_SEC": "8"}):
             cfg = build_config({"market": "#101", "order_size_usd": 15,
                                 "max_position_usd": 200}, None)

@@ -73,6 +73,8 @@ def build_config(public, safety_file, stop_file=None, funds_root=None):
         # to protect. Keep the hard ceiling at one basis point.
         rotation_taker_force_max_spread_bps=bounded("rotation_taker_force_max_spread_bps", "OUTCOME_ROTATION_TAKER_FORCE_MAX_SPREAD_BPS", 0.3, 0.1, 1.0),
         rotation_taker_force_slippage_bps=bounded("rotation_taker_force_slippage_bps", "OUTCOME_ROTATION_TAKER_FORCE_SLIPPAGE_BPS", 0.0, 0.0, 5.0),
+        rotation_taker_hard_after_sec=bounded("rotation_taker_hard_after_sec", "OUTCOME_ROTATION_TAKER_HARD_AFTER_SEC", 600.0, 60.0, 3600.0),
+        rotation_taker_hard_slippage_bps=bounded("rotation_taker_hard_slippage_bps", "OUTCOME_ROTATION_TAKER_HARD_SLIPPAGE_BPS", 25.0, 0.0, 100.0),
         maker_drain_reprice_min_bps=bounded("maker_drain_reprice_min_bps", "OUTCOME_MAKER_DRAIN_REPRICE_MIN_BPS", 0.0, 0.0, 100.0),
         maker_reprice_min_bps=bounded("maker_reprice_min_bps", "OUTCOME_MAKER_REPRICE_MIN_BPS", 0.0, 0.0, 100.0),
         resume_exit=bool(public.get("resume_exit")),
