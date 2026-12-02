@@ -68,8 +68,11 @@ def build_config(public, safety_file, stop_file=None, funds_root=None):
         rotation_taker_max_spread_bps=bounded("rotation_taker_max_spread_bps", "OUTCOME_ROTATION_TAKER_MAX_SPREAD_BPS", 0.3, 0.1, 100.0),
         rotation_taker_slippage_bps=bounded("rotation_taker_slippage_bps", "OUTCOME_ROTATION_TAKER_SLIPPAGE_BPS", 0.0, 0.0, 50.0),
         rotation_taker_force_after_sec=bounded("rotation_taker_force_after_sec", "OUTCOME_ROTATION_TAKER_FORCE_AFTER_SEC", 120.0, 60.0, 3600.0),
-        rotation_taker_force_max_spread_bps=bounded("rotation_taker_force_max_spread_bps", "OUTCOME_ROTATION_TAKER_FORCE_MAX_SPREAD_BPS", 25.0, 0.1, 200.0),
-        rotation_taker_force_slippage_bps=bounded("rotation_taker_force_slippage_bps", "OUTCOME_ROTATION_TAKER_FORCE_SLIPPAGE_BPS", 10.0, 0.0, 100.0),
+        # The forced assist only changes the timing, never the price guard:
+        # crossing a wide spread for a rotation destroys the PnL it is meant
+        # to protect. Keep the hard ceiling at one basis point.
+        rotation_taker_force_max_spread_bps=bounded("rotation_taker_force_max_spread_bps", "OUTCOME_ROTATION_TAKER_FORCE_MAX_SPREAD_BPS", 0.3, 0.1, 1.0),
+        rotation_taker_force_slippage_bps=bounded("rotation_taker_force_slippage_bps", "OUTCOME_ROTATION_TAKER_FORCE_SLIPPAGE_BPS", 0.0, 0.0, 5.0),
         maker_drain_reprice_min_bps=bounded("maker_drain_reprice_min_bps", "OUTCOME_MAKER_DRAIN_REPRICE_MIN_BPS", 0.0, 0.0, 100.0),
         maker_reprice_min_bps=bounded("maker_reprice_min_bps", "OUTCOME_MAKER_REPRICE_MIN_BPS", 0.0, 0.0, 100.0),
         resume_exit=bool(public.get("resume_exit")),

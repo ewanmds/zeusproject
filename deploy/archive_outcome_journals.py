@@ -13,7 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from zeus.journal_archive import archive_terminal_journals  # noqa: E402
+from zeus.journal_archive import (  # noqa: E402
+    archive_terminal_journals,
+    build_history_index,
+)
 
 
 def main() -> int:
@@ -31,12 +34,14 @@ def main() -> int:
         print(f"tenants directory not found: {tenants}")
         return 0
     moved = 0
+    indexed = 0
     for tenant in sorted(tenants.iterdir()):
         if not tenant.is_dir():
             continue
         moved += archive_terminal_journals(
             tenant, keep_recent=args.keep_recent, recent_sec=args.recent_sec)
-    print(f"archived {moved} terminal journals")
+        indexed += len(build_history_index(tenant))
+    print(f"archived {moved} terminal journals; indexed {indexed} performance buckets")
     return 0
 
 

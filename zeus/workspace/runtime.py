@@ -8,6 +8,7 @@ import time
 import uuid
 
 from .accounts import AccountContext
+from zeus.journal_archive import HISTORY_FILE, build_history_index, load_history
 from zeus.safety import safe_error
 
 
@@ -109,6 +110,7 @@ class Runtimes:
         self.factory = manager_factory
         self.items, self.locks, self.read_locks, self.cache = {}, {}, {}, {}
         self.outcome_history = {}
+        self.history_cache = {}
         self.guard = threading.RLock()
         self.source = uuid.uuid4().hex
         self.revisions = {}
@@ -149,6 +151,7 @@ class Runtimes:
                 self.items.pop(owner, None)
                 self.cache.pop(owner, None)
                 self.outcome_history.pop(owner, None)
+                self.history_cache.pop(owner, None)
                 self.revisions.pop(owner, None)
                 self.touched.pop(owner, None)
                 # Keep the (tiny) per-owner locks: a thread may already be
@@ -264,6 +267,24 @@ class Runtimes:
                       'sessions': sessions, 'metrics': metrics}
             self.cache[owner] = (time.monotonic(), result)
             return result
+
+    def history(self, owner, days=90):
+        """Read the compact performance index; never scan archive on live ticks."""
+        days = max(1, min(365, int(days)))
+        key = (owner, days)
+        with self.guard:
+            cached = self.history_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 30:
+                return cached[1]
+        root = self.root / 'tenants' / owner[2:]
+        if not (root / HISTORY_FILE).exists():
+            # First Performance view: build once in this request's worker
+            # thread. Live snapshots keep their own cache and locks.
+            build_history_index(root)
+        rows = load_history(root, days)
+        with self.guard:
+            self.history_cache[key] = (time.monotonic(), rows)
+        return rows
 
     def _outcome_history(self, owner, outcome, procs, active_groups):
         groups = {}

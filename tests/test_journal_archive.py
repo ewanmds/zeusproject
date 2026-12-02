@@ -5,7 +5,7 @@ import time
 import unittest
 from pathlib import Path
 
-from zeus.journal_archive import archive_terminal_journals
+from zeus.journal_archive import archive_terminal_journals, build_history_index, load_history
 from zeus.workspace.runtime import compact_sessions
 
 
@@ -66,6 +66,44 @@ class JournalArchiveTests(unittest.TestCase):
                 root, keep_recent=0, recent_sec=0, now=now)
             self.assertEqual(moved, 0)
             self.assertTrue(old.exists())
+
+
+class HistoryIndexTests(unittest.TestCase):
+    def test_history_index_aggregates_recent_hours_and_older_days(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            now = time.time()
+
+            def leg(name, started, volume, net, fees, fills):
+                stats = root / (name + "-stats.json")
+                stats.write_text(json.dumps({
+                    "volume_usd": volume, "net_pnl": net,
+                    "fees": fees, "fills": fills, "started": started,
+                }), encoding="utf-8")
+                journal = root / (name + ".json")
+                journal.write_text(json.dumps({
+                    "session_id": name, "account_kind": "outcome",
+                    "started": started, "cleanup_confirmed": True,
+                    "stats_file": str(stats),
+                    "config": {"auto_group_id": name},
+                }), encoding="utf-8")
+
+            leg("a" * 32, now - 300, 100, -1, 0.5, 4)
+            leg("b" * 32, now - 400, 50, -0.5, 0.25, 2)
+            leg("c" * 32, now - 3 * 86400, 900, 3, 1.5, 20)
+            rows = build_history_index(root, now=now)
+            recent = [row for row in rows if row["duration_sec"] == 3600]
+            older = [row for row in rows if row["duration_sec"] == 86400]
+            self.assertEqual(len(recent), 1)
+            self.assertEqual(recent[0]["volume_usd"], 150)
+            self.assertEqual(recent[0]["net_pnl"], -1.5)
+            self.assertEqual(recent[0]["fills"], 6)
+            self.assertEqual(len(older), 1)
+            self.assertEqual(older[0]["volume_usd"], 900)
+            self.assertEqual(older[0]["net_pnl"], 3)
+            self.assertTrue((root / "history-index.json").exists())
+            self.assertEqual(len(load_history(root, 1, now=now)), 1)
+            self.assertEqual(len(load_history(root, 7, now=now)), 2)
 
 
 class SessionCompactionTests(unittest.TestCase):

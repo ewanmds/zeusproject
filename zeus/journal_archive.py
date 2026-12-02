@@ -11,6 +11,7 @@ it. The newest terminal journals stay available for the "Terminées" view.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import time
@@ -103,3 +104,134 @@ def archive_terminal_journals(
         logging.getLogger(__name__).info(
             "Archived %d terminal Outcome journals under %s", moved, root / archive_name)
     return moved
+
+
+HISTORY_FILE = "history-index.json"
+HISTORY_HOURLY_SEC = 48 * 3600
+
+
+def _read_stats(record):
+    path = record.get("stats_file")
+    if not path:
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _number(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result == result and abs(result) != float("inf") else None
+
+
+def _history_bucket(started, now):
+    hourly = started >= now - HISTORY_HOURLY_SEC
+    stamp = time.gmtime(started)
+    if hourly:
+        epoch = int(started // 3600 * 3600)
+        key = time.strftime("%Y-%m-%d-%H", stamp)
+        label = time.strftime("%d/%m %Hh", stamp)
+        duration = 3600
+        kind = "hour"
+    else:
+        epoch = calendar.timegm((stamp.tm_year, stamp.tm_mon, stamp.tm_mday,
+                                 0, 0, 0, 0, 0, 0))
+        key = time.strftime("%Y-%m-%d", stamp)
+        label = time.strftime("%d/%m", stamp)
+        duration = 86400
+        kind = "day"
+    return kind, key, epoch, label, duration
+
+
+def build_history_index(root, *, now=None, archive_name: str = "journal-archive"):
+    """Build a compact hourly/daily Outcome performance history.
+
+    The live dashboard must not scan thousands of terminal journals. This
+    index keeps only the numbers needed by the Performance view: volume, net,
+    fees and fills per hour for the recent window and per day beyond it.
+    """
+    root = Path(root)
+    now = time.time() if now is None else now
+    buckets = {}
+    for folder in (root, root / archive_name):
+        if not folder.is_dir():
+            continue
+        for path in _journal_paths(folder):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(record, dict) or record.get("account_kind") != "outcome":
+                continue
+            stats = _read_stats(record)
+            started = _number(record.get("started")) or _number(stats.get("started"))
+            if not started or started <= 0:
+                continue
+            volume = _number(stats.get("volume_usd"))
+            if volume is None:
+                volume = _number(stats.get("volume"))
+            net = _number(stats.get("net_pnl"))
+            fees = _number(stats.get("fees"))
+            fills = _number(stats.get("fills"))
+            complete = None not in (volume, net, fees, fills)
+            if volume is None and net is None and fills is None:
+                continue
+            kind, key, epoch, label, duration = _history_bucket(started, now)
+            bucket = buckets.setdefault(
+                (kind, key), {"started": epoch, "label": label,
+                              "duration": duration, "complete": True,
+                              "volume": 0.0, "net": 0.0, "fees": 0.0, "fills": 0.0})
+            bucket["volume"] += volume or 0.0
+            bucket["net"] += net or 0.0
+            bucket["fees"] += fees or 0.0
+            bucket["fills"] += fills or 0.0
+            bucket["complete"] = bucket["complete"] and complete
+    rows = []
+    for (kind, key), bucket in buckets.items():
+        volume = bucket["volume"]
+        net = bucket["net"]
+        rows.append({
+            "id": f"history-{kind}-{key}",
+            "kind": "outcome", "strategy": "outcome",
+            "name": f"Historique {bucket['label']}",
+            "market": "", "phase": "stopped", "running": False,
+            "cleanup_confirmed": True, "started": bucket["started"],
+            "duration_sec": bucket["duration"], "volume_usd": volume,
+            "net_pnl": net, "fees": bucket["fees"], "fills": bucket["fills"],
+            "cost_per_1m": -net * 1e6 / volume if volume else None,
+            "known_volume_usd": volume, "known_net_pnl": net,
+            "known_fees": bucket["fees"], "known_fills": bucket["fills"],
+            "accounting_complete": bucket["complete"], "stale": False,
+            "position_usd": 0.0, "quotes": [],
+            "config": {"strategy": "outcome", "outcome_side": ""},
+        })
+    rows.sort(key=lambda row: row["started"], reverse=True)
+    target = root / HISTORY_FILE
+    temp = root / (HISTORY_FILE + ".tmp")
+    try:
+        temp.write_text(json.dumps({"built_at": now, "sessions": rows}),
+                        encoding="utf-8")
+        temp.replace(target)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("History index write failed: %s", exc)
+    return rows
+
+
+def load_history(root, days: int = 90, *, now=None):
+    root = Path(root)
+    try:
+        payload = json.loads((root / HISTORY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = payload.get("sessions") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    now = time.time() if now is None else now
+    cutoff = now - max(1, int(days)) * 86400
+    return [row for row in rows if _number(row.get("started")) and row["started"] >= cutoff]
+

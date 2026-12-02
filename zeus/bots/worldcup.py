@@ -327,11 +327,12 @@ class BotConfig:
     rotation_taker_max_spread_bps: float = 0.3
     rotation_taker_slippage_bps: float = 0.0
     # A drain that finds no counterparty for minutes must not block the
-    # logical session forever. After this timeout, allow a wider but still
-    # bounded IOC exit; manual/risk exits remain maker-only.
+    # logical session forever. The forced assist never widens the spread:
+    # crossing a wide book is a PnL loss, so a maker exit keeps priority until
+    # the touch is tight again.
     rotation_taker_force_after_sec: float = 120.0
-    rotation_taker_force_max_spread_bps: float = 25.0
-    rotation_taker_force_slippage_bps: float = 10.0
+    rotation_taker_force_max_spread_bps: float = 0.3
+    rotation_taker_force_slippage_bps: float = 0.0
     account_reconcile_sec: float = 20.0
     max_dust_positions: int = 6
     max_dust_usd: float = 50.0

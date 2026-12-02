@@ -99,11 +99,11 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertEqual(self.exchange.order.call_args.kwargs["sz"], 40.0)
 
     def test_exit_started_keeps_forced_exit_age(self):
-        st = self.state(bid=.50, ask=.501, drain_age=0.0)
+        st = self.state(bid=.50, ask=.50001, drain_age=0.0)
         st.drain_started_at = time.time()
         self.bot.exit_started = time.time() - 200
         self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
-        self.assertEqual(self.exchange.order.call_args.kwargs["limit_px"], .4995)
+        self.assertEqual(self.exchange.order.call_args.kwargs["limit_px"], .5)
         self.assertIn("forced", st.last_action)
 
     def test_thin_bid_depth_keeps_the_exit_ask(self):
@@ -225,31 +225,28 @@ class RotationTakerExitTests(unittest.TestCase):
         self.exchange.order.assert_not_called()
         self.assertIn("spread", st.last_action)
 
-    def test_forced_taker_after_timeout_allows_a_wider_spread(self):
+    def test_forced_taker_never_crosses_a_wider_spread(self):
         st = self.state(bid=.50, ask=.501, drain_age=400.0)
-        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
-        order = self.exchange.order.call_args.kwargs
-        self.assertFalse(order["is_buy"])
-        self.assertEqual(order["sz"], 40.0)
-        self.assertEqual(order["limit_px"], .4995)
-        self.assertIn("forced", st.last_action)
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
+        self.assertIn("spread", st.last_action)
 
-    def test_forced_taker_can_use_depth_within_slippage(self):
-        st = self.state(bid=.50, ask=.501, drain_age=400.0)
-        st.book_bids = [(.50, 5.0), (.4996, 40.0)]
+    def test_forced_taker_can_use_the_whole_bid_depth(self):
+        st = self.state(bid=.50, ask=.50001, drain_age=400.0)
+        st.book_bids = [(.50, 5.0), (.5, 40.0)]
         st.book_depth_ts = time.time()
         self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
-        self.assertEqual(self.exchange.order.call_args.kwargs["limit_px"], .4995)
+        self.assertEqual(self.exchange.order.call_args.kwargs["limit_px"], .5)
 
     def test_restart_preserves_old_drain_age_for_the_forced_exit(self):
         self.drain.write_text(json.dumps({
             "requested_at": time.time() - 400,
             "reason": "low executed $/min",
             "next_market": "#202"}), encoding="utf-8")
-        st = self.state(bid=.50, ask=.501, drain_age=0.0)
+        st = self.state(bid=.50, ask=.50001, drain_age=0.0)
         st.drain_started_at = 0.0
         self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
-        self.assertEqual(self.exchange.order.call_args.kwargs["limit_px"], .4995)
+        self.assertEqual(self.exchange.order.call_args.kwargs["limit_px"], .5)
         self.assertIn("forced", st.last_action)
 
     def test_flat_fill_is_reconciled_immediately(self):
@@ -320,8 +317,8 @@ class RotationTakerConfigTests(unittest.TestCase):
         self.assertEqual(cfg.rotation_taker_max_spread_bps, 0.3)
         self.assertEqual(cfg.rotation_taker_slippage_bps, 0.0)
         self.assertEqual(cfg.rotation_taker_force_after_sec, 120.0)
-        self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 25.0)
-        self.assertEqual(cfg.rotation_taker_force_slippage_bps, 10.0)
+        self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 0.3)
+        self.assertEqual(cfg.rotation_taker_force_slippage_bps, 0.0)
         self.assertEqual(cfg.max_dust_positions, 6)
         self.assertEqual(cfg.max_dust_usd, 50.0)
         cfg = build_config({"market": "#101", "order_size_usd": 15,
@@ -334,8 +331,8 @@ class RotationTakerConfigTests(unittest.TestCase):
         self.assertEqual(cfg.rotation_taker_after_sec, 3.0)
         self.assertEqual(cfg.rotation_taker_max_spread_bps, 100.0)
         self.assertEqual(cfg.rotation_taker_force_after_sec, 60.0)
-        self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 200.0)
-        self.assertEqual(cfg.rotation_taker_force_slippage_bps, 100.0)
+        self.assertEqual(cfg.rotation_taker_force_max_spread_bps, 1.0)
+        self.assertEqual(cfg.rotation_taker_force_slippage_bps, 5.0)
         with patch.dict(os.environ, {"OUTCOME_ROTATION_TAKER_AFTER_SEC": "8"}):
             cfg = build_config({"market": "#101", "order_size_usd": 15,
                                 "max_position_usd": 200}, None)

@@ -303,6 +303,12 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
     def workspace(who=Depends(identity)):
         return runtimes.snapshot(who['wallet'])
 
+    @app.get('/api/v2/history')
+    def history(days: int = 90, who=Depends(identity)):
+        if not 1 <= days <= 365:
+            raise HTTPException(422, 'History window must be between 1 and 365 days')
+        return {'sessions': runtimes.history(who['wallet'], days)}
+
     @app.get('/api/v2/markets')
     async def markets(strategy: Literal['outcome', 'bbo', 'mid'] = 'outcome', who=Depends(identity)):
         from zeus.server import public_catalogs, _grid_token_payload
