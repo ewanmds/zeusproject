@@ -1,12 +1,13 @@
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { Empty } from "../ui";
 import { SegmentedControl } from "../components/SegmentedControl";
 import { StatsGrid, Skeleton } from "../components/feedback";
 import { DataTable } from "../components/DataTable";
 import { TradeJournalTable } from "../components/TradeJournalTable";
 import { RichPopover } from "../components/fields";
-import { usd } from "../data";
+import { api, usd } from "../data";
 import { strategies } from "../config";
+import type { Session } from "../types";
 import {
   filterByVenue,
   sumAvailable,
@@ -37,7 +38,30 @@ export function PerformanceView({
   setWalletModal,
 }: PerformanceProps) {
   const [venue, setVenue] = useState<Venue>("all");
-  const filtered = useMemo(() => filterByVenue(history, venue), [history, venue]);
+  const [historic, setHistoric] = useState<Session[]>([]);
+  useEffect(() => {
+    if (!owner) {
+      setHistoric([]);
+      return;
+    }
+    let alive = true;
+    setHistoric([]);
+    api<{ sessions: Session[] }>(`/history?days=${period}`, undefined, {}, 15000)
+      .then((data) => {
+        if (alive && Array.isArray(data.sessions)) setHistoric(data.sessions);
+      })
+      .catch(() => {
+        // The live snapshot remains a valid fallback for the current period.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [owner, period]);
+  const performanceRows = historic.length ? historic : history;
+  const filtered = useMemo(
+    () => filterByVenue(performanceRows, venue),
+    [performanceRows, venue],
+  );
   const volume = sumAvailable(filtered, "volume_usd");
   const net = sumAvailable(filtered, "net_pnl");
   const fees = sumAvailable(filtered, "fees");
