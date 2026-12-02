@@ -11,7 +11,7 @@ import { FeedbackButton } from "./components/FeedbackButton";
 import type { Draft, View, Session, Agent, Operation, Snapshot } from "./types";
 import { resolveStopSnapshot } from "./presentation/stop";
 import { activeSessionCount, sessionVisible } from "./presentation/session";
-import { launchPayload, formBlockReason } from "./presentation/launch";
+import { launchPayload, formBlockReason, outcomeLabel } from "./presentation/launch";
 import { useI18n } from "./i18n";
 import { NavDock } from "./components/layout";
 import { WorkspacePane } from "./components/WorkspaceMotion";
@@ -169,7 +169,12 @@ export default function App() {
     };
   }, [owner, draft.strategy]);
   useEffect(() => {
-    if (view !== "run" || !owner || draft.strategy !== "outcome") {
+    if (
+      view !== "run" ||
+      !owner ||
+      draft.strategy !== "outcome" ||
+      draft.selection_mode === "manual"
+    ) {
       setScanner(null);
       return;
     }
@@ -219,7 +224,15 @@ export default function App() {
       alive = false;
       Object.values(timers).forEach(clearTimeout);
     };
-  }, [view, owner, draft.strategy, draft.side, draft.order_usd, draft.spread_bps]);
+  }, [
+    view,
+    owner,
+    draft.strategy,
+    draft.selection_mode,
+    draft.side,
+    draft.order_usd,
+    draft.spread_bps,
+  ]);
   useEffect(() => {
     let prefix = 0;
     const keyboard = (event: KeyboardEvent) => {
@@ -251,7 +264,10 @@ export default function App() {
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
   }, []);
-  const update = (key: keyof Draft, value: string | number | null) => {
+  const update = (
+    key: keyof Draft,
+    value: string | number | boolean | null,
+  ) => {
     setActionErrors((old) => ({ ...old, run: "" }));
     setDraft((old) => ({ ...old, [key]: value }));
     setReview(null);
@@ -494,6 +510,15 @@ export default function App() {
     ? sessions.find((s) => s.id === selected.id) || selected
     : null;
   const reviewOutcome = review?.config.strategy === "outcome";
+  const reviewManual =
+    reviewOutcome && review.config.selection_mode === "manual";
+  const reviewMarket = reviewManual
+    ? outcomeLabel(
+        markets.find(
+          (market) => String(market.key) === String(review.config.market),
+        ) || { key: review.config.market },
+      )
+    : "";
   const reviewSide =
     review?.config.side === "yes"
       ? "Yes"
@@ -713,7 +738,9 @@ export default function App() {
                 <dt>Marché</dt>
                 <dd>
                   {reviewOutcome
-                    ? "Sélection Auto · " + reviewSide
+                    ? reviewManual
+                      ? `Manuel · ${reviewMarket} · ${reviewSide}`
+                      : "Sélection Auto · " + reviewSide
                     : review.config.market}
                 </dd>
               </div>

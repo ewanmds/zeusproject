@@ -17,6 +17,7 @@ import {
   capError,
   formBlockReason,
   orderMax,
+  outcomeLabel,
   quickAmounts,
   sideLabel,
 } from "../presentation/launch";
@@ -64,6 +65,19 @@ export function RunView({
   const block = formBlockReason(draft, available);
   const quick = quickAmounts(draft, available);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const manual = draft.strategy === "outcome" && draft.selection_mode === "manual";
+  const outcomeOptions = markets
+    .filter((market) => market?.key)
+    .map((market) => ({
+      value: String(market.key),
+      label: outcomeLabel(market),
+    }));
+  const selectedOutcome = markets.find(
+    (market) => String(market?.key) === draft.market,
+  );
+  const selectedOutcomeLabel = selectedOutcome
+    ? outcomeLabel(selectedOutcome)
+    : draft.market;
   return (
     <>
       <div className="page-heading">
@@ -187,20 +201,95 @@ export function RunView({
             )}
           </div>
           {draft.strategy === "outcome" ? (
-            <div className="field">
-              <span className="field-label">Côté Outcome</span>
-              <SegmentedControl
-                label="Côté Outcome"
-                value={draft.side ?? ""}
-                options={[
-                  { value: "yes", label: "Yes" },
-                  { value: "no", label: "No" },
-                ]}
-                onValueChange={(side) =>
-                  update("side", side as "yes" | "no")
-                }
-              />
-            </div>
+            <>
+              <div className="field">
+                <span className="field-label">Sélection du marché</span>
+                <SegmentedControl
+                  label="Sélection du marché Outcome"
+                  value={draft.selection_mode ?? "auto"}
+                  options={[
+                    { value: "auto", label: "Auto" },
+                    { value: "manual", label: "Manuel" },
+                  ]}
+                  onValueChange={(mode) =>
+                    update("selection_mode", mode as "auto" | "manual")
+                  }
+                />
+                <span className="field-hint">
+                  {manual
+                    ? "Choisissez vous-même le marché, y compris un sous-marché d'événement."
+                    : "Le scanner choisit le meilleur marché éligible."}
+                </span>
+              </div>
+              <div className="field">
+                <span className="field-label">Côté Outcome</span>
+                <SegmentedControl
+                  label="Côté Outcome"
+                  value={draft.side ?? ""}
+                  options={[
+                    { value: "yes", label: "Yes" },
+                    { value: "no", label: "No" },
+                  ]}
+                  onValueChange={(side) =>
+                    update("side", side as "yes" | "no")
+                  }
+                />
+              </div>
+              {manual && (
+                <>
+                  <div className="field">
+                    <label htmlFor="market">Marché Outcome</label>
+                    <HaloInput
+                      aria-label="Rechercher un marché Outcome"
+                      placeholder="Rechercher un événement ou un sous-marché…"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                    />
+                    <Suspense
+                      fallback={
+                        <p className="hint">Chargement de la sélection…</p>
+                      }
+                    >
+                      <MarketSelect
+                        label="Marché Outcome"
+                        value={draft.market}
+                        search={search}
+                        onChange={(value) => update("market", value)}
+                        options={outcomeOptions}
+                      />
+                    </Suspense>
+                    {selectedOutcomeLabel && (
+                      <span className="field-hint">
+                        Sélection : {selectedOutcomeLabel}
+                      </span>
+                    )}
+                    {!owner && (
+                      <span className="field-hint">
+                        Connectez votre wallet pour charger les marchés.
+                      </span>
+                    )}
+                  </div>
+                  <div className="field">
+                    <span className="field-label">Après lancement</span>
+                    <SegmentedControl
+                      label="Comportement après lancement"
+                      value={draft.manual_auto_rotate ? "rotate" : "stay"}
+                      options={[
+                        { value: "stay", label: "Rester" },
+                        { value: "rotate", label: "Rotation Auto" },
+                      ]}
+                      onValueChange={(mode) =>
+                        update("manual_auto_rotate", mode === "rotate")
+                      }
+                    />
+                    <span className="field-hint">
+                      Rester garde ce marché. Rotation Auto utilise le même
+                      moteur de rotation qu'Auto Outcome.
+                    </span>
+                  </div>
+                </>
+              )}
+            </>
           ) : (
             <div className="field">
               <label htmlFor="market">Marché HIP-3</label>
@@ -363,7 +452,7 @@ export function RunView({
               )}
             </div>
           </ResponsiveOptions>
-          {draft.strategy === "outcome" && owner && (
+          {draft.strategy === "outcome" && owner && !manual && (
             <section className={"scanner" + (scannerOpen ? " open" : "")}>
               <button
                 type="button"
@@ -490,7 +579,9 @@ export function RunView({
               <dt>Marché</dt>
               <dd>
                 {draft.strategy === "outcome"
-                  ? "Sélection Auto"
+                  ? manual
+                    ? selectedOutcomeLabel || "À sélectionner"
+                    : "Sélection Auto"
                   : draft.market || "À sélectionner"}
               </dd>
             </div>
