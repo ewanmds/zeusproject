@@ -129,6 +129,9 @@ class WorldcupStartRequest(BaseModel):
     # Low fills rotate to the next market; the logical session continues under
     # one auto_group_id until the user stops it.
     auto_rotate: bool = True
+    # A manually selected first market may continue with the same low-fill
+    # rotation engine. Off by default so a manual choice stays put.
+    manual_auto_rotate: bool = False
     auto_rotation_after_sec: float = Field(default=180, ge=30, le=3600, allow_inf_nan=False)
     auto_market_cooldown_sec: float = Field(default=300, ge=60, le=86400, allow_inf_nan=False)
     auto_min_fill_usd_per_min: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)

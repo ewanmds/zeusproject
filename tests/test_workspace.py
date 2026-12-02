@@ -117,6 +117,30 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/v2/sessions/x/stop', json={}).status_code, 401)
         self.assertEqual(self.client.get('/api/outcomes/status').status_code, 404)
 
+    def test_manual_outcome_launch_uses_the_selected_market_and_rotation_choice(self):
+        self.login(self.client, self.a)
+        self.authorize(self.client, self.a)
+        response = self.client.post(
+            '/api/v2/sessions',
+            json={'strategy': 'outcome', 'order_usd': 25, 'position_cap': 200,
+                  'selection_mode': 'manual', 'market': '#101', 'side': 'no',
+                  'manual_auto_rotate': True},
+            headers={'Idempotency-Key': 'manual-outcome-command-1234'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json().get('phase'), 'confirmed', response.text)
+        manager = self.app.state.runtimes.manager(self.a.address.lower())
+        config = manager.rows[-1]['config']
+        self.assertEqual(config['selection_mode'], 'manual')
+        self.assertEqual(config['market'], '#101')
+        self.assertEqual(config['outcome_side'], 'no')
+        self.assertTrue(config['manual_auto_rotate'])
+        self.assertTrue(config['auto_rotate'])
+        missing = self.client.post(
+            '/api/v2/sessions/preview',
+            json={'strategy': 'outcome', 'order_usd': 25, 'position_cap': 200,
+                  'selection_mode': 'manual'})
+        self.assertEqual(missing.status_code, 400)
+
     def test_manual_market_stop_is_explicit_and_tenant_scoped(self):
         self.login(self.client, self.a)
         self.authorize(self.client, self.a)

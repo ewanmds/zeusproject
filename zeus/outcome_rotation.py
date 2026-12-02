@@ -30,7 +30,8 @@ class OutcomeRotation:
     def register(self, session, config, group_id=None):
         if not config.get("auto_rotate", True):
             return
-        if config.get("selection_mode") != "auto" and not config.get("resume_rotation"):
+        if (config.get("selection_mode") != "auto"
+                and not (config.get("resume_rotation") or config.get("manual_auto_rotate"))):
             return
         with self.lock:
             if self.closed.is_set():

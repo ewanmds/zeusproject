@@ -6,11 +6,13 @@ export function MarketSelect({
   options,
   onChange,
   search = "",
+  label = "Marché",
 }: {
   value: string;
   options: { value: string; label: string }[];
   onChange: (value: string) => void;
   search?: string;
+  label?: string;
 }) {
   const filtered = options.filter((option) =>
     option.label.toLowerCase().includes(search.toLowerCase()),
@@ -26,7 +28,7 @@ export function MarketSelect({
       <Select.Trigger
         id="market"
         className="market-select"
-        aria-label="Marché HIP-3"
+        aria-label={label}
         data-layro="preetsuthar17/select"
       >
         <Select.Value>

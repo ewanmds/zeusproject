@@ -14,6 +14,35 @@ from zeus.outcome_rotation import OutcomeRotation
 from zeus.safety import SafetyLatch
 
 
+class ManualRotationRegistrationTests(unittest.TestCase):
+    def owner(self):
+        return SimpleNamespace(procs={}, status=Mock(return_value={'bots': []}),
+                               start=Mock())
+
+    def test_manual_first_market_can_opt_into_the_same_rotation_engine(self):
+        rotation = OutcomeRotation(self.owner())
+        with patch.object(rotation, '_loop'):
+            rotation.register(
+                {'session_id': 'one'},
+                {'selection_mode': 'manual', 'auto_rotate': True,
+                 'manual_auto_rotate': True, 'order_size_usd': 70,
+                 'outcome_side': 'no'},
+                group_id='manual-rotate')
+        self.assertIn('manual-rotate', rotation.groups)
+        self.assertFalse(rotation.groups['manual-rotate']['cancelled'])
+
+    def test_manual_fixed_market_never_registers_a_rotation(self):
+        rotation = OutcomeRotation(self.owner())
+        with patch.object(rotation, '_loop'):
+            rotation.register(
+                {'session_id': 'one'},
+                {'selection_mode': 'manual', 'auto_rotate': False,
+                 'manual_auto_rotate': False, 'order_size_usd': 70,
+                 'outcome_side': 'no'},
+                group_id='manual-fixed')
+        self.assertNotIn('manual-fixed', rotation.groups)
+
+
 class FlatRotationTests(unittest.TestCase):
     def fixture(self, folder, **overrides):
         now = time.time()

@@ -77,6 +77,9 @@ class Launch(Input):
     position_cap: float = Field(ge=10.5, le=10000000, allow_inf_nan=False)
     market: str = Field(default='', max_length=64)
     side: Literal['yes', 'no'] = 'no'
+    # Outcome only: auto (scanner) or manual (the user picked the first market).
+    selection_mode: Literal['auto', 'manual'] = 'auto'
+    manual_auto_rotate: bool = False
     spread_bps: float = Field(default=10, gt=0, le=100, allow_inf_nan=False)
     offset_bps: float = Field(default=1, ge=0, lt=10000, allow_inf_nan=False)
     duration_sec: float | None = Field(default=None, ge=60, le=2592000, allow_inf_nan=False)
@@ -351,6 +354,8 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
     def preview(body: Launch, who=Depends(mutation)):
         if body.order_usd > body.position_cap: raise ValueError('Position cap must cover one order')
         if body.strategy != 'outcome' and not body.market: raise ValueError('Choose a market')
+        if body.strategy == 'outcome' and body.selection_mode == 'manual' and not body.market.strip():
+            raise ValueError('Choose an Outcome market')
         if body.strategy != 'outcome' and (body.duration_sec or body.target_volume_usd):
             raise ValueError('Duration and volume targets are currently available for Auto Outcome')
         balance = accounts.balances(who['wallet'])
@@ -366,6 +371,8 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
         if body.order_usd > body.position_cap: raise ValueError('Position cap must cover one order')
         if body.strategy != 'outcome' and not body.market:
             raise ValueError('Choose a market')
+        if body.strategy == 'outcome' and body.selection_mode == 'manual' and not body.market.strip():
+            raise ValueError('Choose an Outcome market')
         if body.strategy != 'outcome' and (body.duration_sec or body.target_volume_usd):
             raise ValueError('Duration and volume targets are currently available for Auto Outcome')
         command, created = store.reserve_command(who['wallet'], key, body.model_dump())

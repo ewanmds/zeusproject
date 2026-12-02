@@ -376,16 +376,35 @@ class Runtimes:
             manager = self.manager(owner)
             manager.account_context = context
             if payload['strategy'] == 'outcome':
-                req = WorldcupStartRequest(selection_mode='auto', outcome_side=payload['side'], exec_mode='maker',
-                      two_sided=True, full_size_quotes=True, order_size_usd=payload['order_usd'],
-                      max_position_usd=payload['position_cap'], auto_max_spread_bps=payload['spread_bps'],
-                      # Low fills rotate to the next market. The logical
-                      # session stays visible under one auto_group_id; it never
-                      # ends unless the user presses Stop. Keep a long enough
-                      # window for the post-only queue to actually fill.
-                      auto_rotate=True, auto_rotation_after_sec=180,
-                      session_duration_sec=payload.get('duration_sec'), target_volume_usd=payload.get('target_volume_usd'),
-                      session_stop_loss_usd=payload.get('stop_loss_usd', 50))
+                mode = str(payload.get('selection_mode') or 'auto')
+                if mode == 'manual':
+                    market = str(payload.get('market') or '').strip()
+                    if not market:
+                        raise ValueError('Choose an Outcome market')
+                    rotate = bool(payload.get('manual_auto_rotate', False))
+                    req = WorldcupStartRequest(
+                        selection_mode='manual', market=market,
+                        outcome_side=payload['side'], exec_mode='maker',
+                        two_sided=True, full_size_quotes=True,
+                        order_size_usd=payload['order_usd'],
+                        max_position_usd=payload['position_cap'],
+                        auto_max_spread_bps=payload['spread_bps'],
+                        auto_rotate=rotate, manual_auto_rotate=rotate,
+                        auto_rotation_after_sec=180,
+                        session_duration_sec=payload.get('duration_sec'),
+                        target_volume_usd=payload.get('target_volume_usd'),
+                        session_stop_loss_usd=payload.get('stop_loss_usd', 50))
+                else:
+                    req = WorldcupStartRequest(selection_mode='auto', outcome_side=payload['side'], exec_mode='maker',
+                          two_sided=True, full_size_quotes=True, order_size_usd=payload['order_usd'],
+                          max_position_usd=payload['position_cap'], auto_max_spread_bps=payload['spread_bps'],
+                          # Low fills rotate to the next market. The logical
+                          # session stays visible under one auto_group_id; it never
+                          # ends unless the user presses Stop. Keep a long enough
+                          # window for the post-only queue to actually fill.
+                          auto_rotate=True, auto_rotation_after_sec=180,
+                          session_duration_sec=payload.get('duration_sec'), target_volume_usd=payload.get('target_volume_usd'),
+                          session_stop_loss_usd=payload.get('stop_loss_usd', 50))
                 result = manager.start_worldcup(req)
             else:
                 req = GridStartRequest(token=payload['market'], strategy=payload['strategy'], mode='live',

@@ -39,6 +39,8 @@ export interface Draft {
   position_cap: number;
   market: string;
   side: "yes" | "no" | null;
+  selection_mode?: "auto" | "manual";
+  manual_auto_rotate?: boolean;
   spread_bps: number;
   offset_bps: number;
   duration_sec: number | null;

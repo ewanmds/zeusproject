@@ -3,10 +3,10 @@ export const strategies = [
   {
     id: "outcome",
     icon: "auto",
-    name: "Auto Outcome",
+    name: "Outcome",
     label: "HIP-4",
-    description: "Meilleur marché, en automatique.",
-    detail: "Sélection automatique",
+    description: "Volume continu, auto ou manuel.",
+    detail: "Auto / manuel",
   },
   {
     id: "bbo",
@@ -37,6 +37,8 @@ export const initial: Draft = {
   position_cap: 200,
   market: "",
   side: null,
+  selection_mode: "auto",
+  manual_auto_rotate: false,
   spread_bps: 10,
   offset_bps: 1,
   duration_sec: null,

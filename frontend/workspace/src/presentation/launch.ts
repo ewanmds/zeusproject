@@ -16,7 +16,13 @@ const money = (value: number) =>
 /** The server requires order_usd <= position_cap for every strategy. */
 export function launchPayload(draft: Draft): Draft {
   const side = draft.side ?? "no";
-  if (draft.strategy === "outcome") return { ...draft, side };
+  if (draft.strategy === "outcome")
+    return {
+      ...draft,
+      side,
+      selection_mode: draft.selection_mode ?? "auto",
+      manual_auto_rotate: draft.manual_auto_rotate ?? false,
+    };
   const cap = Number.isFinite(draft.position_cap)
     ? draft.position_cap
     : MIN_ORDER_USD;
@@ -25,6 +31,14 @@ export function launchPayload(draft: Draft): Draft {
     side,
     position_cap: Math.max(cap, draft.order_usd, MIN_ORDER_USD),
   };
+}
+
+/** Human label for a catalog outcome row, including event sub-markets. */
+export function outcomeLabel(market: any): string {
+  const event = String(market?.question_title ?? "").trim();
+  const name = String(market?.name ?? "").trim();
+  if (event && name && event !== name) return `${event} — ${name}`;
+  return name || event || String(market?.key ?? "");
 }
 
 export function orderMax(
@@ -121,6 +135,12 @@ export function formBlockReason(
   if (amountError(draft, available)) return "amount";
   if (capError(draft)) return "cap";
   if (draft.strategy === "outcome" && !draft.side) return "side";
+  if (
+    draft.strategy === "outcome" &&
+    draft.selection_mode === "manual" &&
+    !draft.market.trim()
+  )
+    return "market";
   if (draft.strategy !== "outcome" && !draft.market.trim()) return "market";
   return null;
 }

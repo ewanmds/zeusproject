@@ -6,7 +6,7 @@ type Workspace = ReturnType<typeof useWorkspace>;
 export interface RunProps {
   w: Workspace;
   draft: Draft;
-  update: (key: keyof Draft, value: string | number | null) => void;
+  update: (key: keyof Draft, value: string | number | boolean | null) => void;
   setDraft: Setter<Draft>;
   setReview: Setter<any>;
   markets: any[];

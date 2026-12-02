@@ -578,10 +578,16 @@ class OutcomeSupervisor:
             public['session_expires_at'] = time.time()+public['session_duration_sec']
         public["market"] = market
         public["outcome_side"] = side
-        if selection is not None:
+        if request.selection_mode == "manual":
+            # The manual picker offers the same touch pricing as Auto; the
+            # request model keeps a numeric default for legacy callers.
+            public["maker_spread_pct"] = None
+        if (selection is not None
+                or (request.selection_mode == "manual" and request.manual_auto_rotate)):
             public["two_sided"] = True
             public["rotation_pnl_carry"] = self.rotation.groups[rotation_group].get("pnl_carry", 0) if rotation_group else 0
             public['session_volume_carry'] = self.rotation.groups[rotation_group].get('volume_carry', 0) if rotation_group else 0
+        if selection is not None:
             public["auto_selection"] = {**selection, "selected_at": time.time()}
             # Quote at touch instead of improving a spread chosen in a draft.
             public["maker_spread_pct"] = None
@@ -617,7 +623,8 @@ class OutcomeSupervisor:
                     and latest.get("cleanup_confirmed") is not True):
                 raise RuntimeError("Arrêt non confirmé sur ce marché : vérifiez l'ancienne session dans Terminées avant de relancer")
             session_id = uuid.uuid4().hex
-            if rotation_group or public.get("selection_mode") == "auto":
+            if (rotation_group or public.get("selection_mode") == "auto"
+                    or public.get("manual_auto_rotate")):
                 public["auto_group_id"] = rotation_group or public.get("auto_group_id") or session_id
             runtime = self.root / "runtime" / session_id
             runtime.mkdir(parents=True, exist_ok=False)
