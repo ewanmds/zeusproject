@@ -256,30 +256,25 @@ class RotationTakerExitTests(unittest.TestCase):
         self.exchange.order.assert_not_called()
         self.assertIn("spread", st.last_action)
 
-    def test_inventory_stop_uses_a_bounded_taker_after_five_seconds(self):
+    def test_inventory_stop_never_crosses_the_spread(self):
         self.drain.write_text(json.dumps({
             "requested_at": time.time() - 20,
             "reason": "inventory stop 250bps >= 200bps"}), encoding="utf-8")
         st = self.state(bid=.50, ask=.52, drain_age=20.0)
         st.avg_entry_px = .55
-        st.inventory_loss_at = time.time() - 10
         self.bot.exit_reason = "inventory stop 250bps >= 200bps"
         self.bot.exit_started = time.time() - 20
-        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
-        order = self.exchange.order.call_args.kwargs
-        self.assertFalse(order["is_buy"])
-        self.assertEqual(order["limit_px"], .4975)
-        self.assertIn("inventory stop", st.last_action)
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
 
-    def test_inventory_stop_waits_five_seconds_before_the_taker(self):
+    def test_inventory_stop_stays_maker_only_after_ten_minutes(self):
         self.drain.write_text(json.dumps({
-            "requested_at": time.time() - 2,
+            "requested_at": time.time() - 900,
             "reason": "inventory stop 250bps >= 200bps"}), encoding="utf-8")
-        st = self.state(bid=.50, ask=.52, drain_age=2.0)
+        st = self.state(bid=.50, ask=.52, drain_age=900.0)
         st.avg_entry_px = .55
-        st.inventory_loss_at = time.time() - 2
         self.bot.exit_reason = "inventory stop 250bps >= 200bps"
-        self.bot.exit_started = time.time() - 2
+        self.bot.exit_started = time.time() - 900
         self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
         self.exchange.order.assert_not_called()
 
