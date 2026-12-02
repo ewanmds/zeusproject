@@ -158,10 +158,14 @@ def build_history_index(root, *, now=None, archive_name: str = "journal-archive"
     root = Path(root)
     now = time.time() if now is None else now
     buckets = {}
+    seen = set()
     for folder in (root, root / archive_name):
         if not folder.is_dir():
             continue
         for path in _journal_paths(folder):
+            if path.name in seen:
+                continue
+            seen.add(path.name)
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
