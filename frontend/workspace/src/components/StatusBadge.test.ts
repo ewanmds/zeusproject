@@ -19,10 +19,16 @@ describe("session status evidence", () => {
     for (const state of ["Fees exceed spread", "Fees unavailable", "Risk paused"])
       expect(sessionStatus({ ...active, state }, false).tone).toBe("online");
   });
-  it("labels a requested sale without the maker-exit badge", () => {
+  it("labels a requested sale only when the ask is actually working", () => {
+    const askWorking = [{ ask_price: 0.5, ask_size: 10, bid_price: null, bid_size: 0 }];
     expect(
       sessionStatus(
-        { ...active, phase: "draining", exit_requested: true },
+        {
+          ...active,
+          phase: "draining",
+          exit_requested: true,
+          quotes: askWorking,
+        },
         false,
       ),
     ).toEqual({ tone: "maintenance", label: "Vente" });
@@ -30,6 +36,34 @@ describe("session status evidence", () => {
       .toEqual({ tone: "maintenance", label: "Ask" });
     expect(sessionStatus({ ...active, stop_reason: "old low executed $/min" }, false))
       .toEqual({ tone: "online", label: "Bid" });
+  });
+  it("shows cleaning instead of a sale for unsellable dust", () => {
+    expect(
+      sessionStatus(
+        {
+          ...active,
+          phase: "draining",
+          exit_requested: true,
+          quotes: [{ ask_price: null, ask_size: 0 }],
+          unsellable_qty: 6,
+          dust_usd: 4.19,
+        },
+        false,
+      ),
+    ).toEqual({ tone: "degraded", label: "Nettoyage" });
+  });
+  it("waits for a sale when no ask is working and nothing is dust", () => {
+    expect(
+      sessionStatus(
+        {
+          ...active,
+          phase: "draining",
+          exit_requested: true,
+          quotes: [],
+        },
+        false,
+      ),
+    ).toEqual({ tone: "maintenance", label: "Attente vente" });
   });
   it("lets workspace and worker staleness override a working bid", () => {
     for (const [session, stale] of [
