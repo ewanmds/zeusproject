@@ -26,7 +26,7 @@ class RotationTakerExitTests(unittest.TestCase):
                 {"filled": {"totalSz": "40.0", "avgPx": "0.5", "oid": 99}}]}}})
         self.bot = make_bot()
         self.bot.cfg.rotation_file = str(self.drain)
-        # Keep the fast-taker unit cases explicit; production defaults to 600 s.
+        # Keep the fast-taker unit cases explicit; production also starts at 12 s.
         self.bot.cfg.rotation_taker_after_sec = 12.0
         self.bot.cfg.rotation_taker_force_after_sec = 120.0
         self.bot.running = True
@@ -370,7 +370,7 @@ class RotationTakerConfigTests(unittest.TestCase):
     def test_defaults_and_bounded_overrides(self):
         cfg = build_config({"market": "#101", "order_size_usd": 15,
                             "max_position_usd": 200}, None)
-        self.assertEqual(cfg.rotation_taker_after_sec, 600.0)
+        self.assertEqual(cfg.rotation_taker_after_sec, 12.0)
         self.assertEqual(cfg.rotation_taker_max_spread_bps, 0.3)
         self.assertEqual(cfg.rotation_taker_slippage_bps, 0.0)
         self.assertEqual(cfg.rotation_taker_force_after_sec, 600.0)
