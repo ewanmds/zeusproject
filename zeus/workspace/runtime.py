@@ -79,6 +79,30 @@ def visible_session(row, kind):
         'available_usdc': row.get('available_usdc')}
 
 
+HISTORY_LIMIT = 100
+
+
+def compact_sessions(sessions, limit=HISTORY_LIMIT):
+    """Keep the payload bounded while preserving every unresolved session.
+
+    Completed rows dominate long-running accounts. Their order book is no
+    longer needed, and the UI only renders a recent history, so drop the heavy
+    quotes and cap the terminal list. Live/unconfirmed rows are never dropped.
+    """
+    live, done = [], []
+    for session in sessions:
+        if session.get("running") or not session.get("cleanup_confirmed"):
+            live.append(session)
+        else:
+            done.append(session)
+    done.sort(key=lambda row: row.get("started") or 0, reverse=True)
+    kept = live + done[:max(0, int(limit))]
+    for session in kept:
+        if not session.get("running"):
+            session["quotes"] = []
+    return kept
+
+
 class Runtimes:
     def __init__(self, root, store, accounts, manager_factory=None):
         self.root, self.store, self.accounts = Path(root), store, accounts
@@ -268,6 +292,7 @@ class Runtimes:
                        'duration_sec': max(0, number(snap.get('end_time') or snap.get('ts') or 0)-number(snap.get('start_time') or 0))}
                 row['cost_per_1m'] = -row['net_pnl']*1e6/row['volume_usd'] if complete and row['volume_usd'] else None
                 sessions.append(visible_session(row, 'grid'))
+            sessions = compact_sessions(sessions)
             sessions.sort(key=lambda b: b.get('started') or 0, reverse=True)
             # The account summary and the "En cours" count describe live
             # execution only. Unconfirmed stopped rows stay available in

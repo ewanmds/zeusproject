@@ -234,8 +234,11 @@ export function useWorkspace() {
     void funds();
     void open();
     const timer = window.setInterval(() => {
-      if (!document.hidden && Date.now() - store.received > 1500) void poll();
-    }, 2000);
+      // The WebSocket normally publishes every 0.5 s. If it is unavailable,
+      // keep a one-second REST fallback so the card never jumps to a stale
+      // banner on mobile networks where direct sockets are filtered.
+      if (!document.hidden && Date.now() - store.received > 1200) void poll();
+    }, 1000);
     const balanceTimer = window.setInterval(funds, 20000);
     const visible = () => {
       if (!document.hidden) {

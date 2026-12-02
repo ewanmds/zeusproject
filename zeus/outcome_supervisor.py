@@ -13,6 +13,7 @@ import uuid
 
 from zeus import PROJECT_ROOT
 from zeus.dashboard import localize_state
+from zeus.journal_archive import archive_terminal_journals
 from zeus.process_control import ProcessLock, account_key, pid_alive
 from zeus.safety import atomic_json, finite, safe_error, read_json
 
@@ -68,6 +69,7 @@ class OutcomeSupervisor:
         # Live workers which stopped heartbeating are restarted through the
         # crash path. Keep one attempt per session per minute.
         self._stuck_restarts = {}
+        self._journal_archive_at = 0.0
         self._closed = threading.Event()
         self._recovery_thread = threading.Thread(
             target=self._recovery_loop, name="outcome-auto-recover", daemon=True)
@@ -103,9 +105,62 @@ class OutcomeSupervisor:
         log = logging.getLogger(__name__)
         while not self._closed.wait(5):
             try:
+                self._archive_terminal_journals()
+            except Exception:
+                log.exception("Outcome journal archive failed")
+            try:
                 self._auto_recover()
             except Exception:
                 log.exception("Outcome auto-recovery loop failed")
+
+    def _archive_terminal_journals(self):
+        """Move old confirmed legs out of the hot scan path.
+
+        The rotation controller keeps every leg of an active logical session,
+        so those files must stay in the tenant root. Everything else terminal
+        and older than the recent window can be read on demand from the
+        archive without slowing every live snapshot.
+        """
+        root = getattr(self.manager, "state_dir", None)
+        if root is None:
+            return 0
+        now = time.time()
+        if now - getattr(self, "_journal_archive_at", 0.0) < 300:
+            return 0
+        self._journal_archive_at = now
+        manager_lock = getattr(self.manager, "lock", None)
+        if manager_lock is None:
+            procs = dict(getattr(self, "procs", {}))
+        else:
+            with manager_lock:
+                procs = dict(self.procs)
+        active_groups, active_sessions = set(), set(procs)
+        for session_id, info in procs.items():
+            config = info.get("config") or {}
+            group = config.get("auto_group_id") or info.get("auto_group_id")
+            if group:
+                active_groups.add(str(group))
+            if session_id:
+                active_sessions.add(str(session_id))
+        rotation = getattr(self, "rotation", None)
+        if rotation is not None:
+            with rotation.lock:
+                for group_id, group in rotation.groups.items():
+                    if not group.get("cancelled"):
+                        active_groups.add(str(group_id))
+        moved = archive_terminal_journals(
+            root, active_groups=active_groups, active_sessions=active_sessions,
+            keep_recent=100)
+        if moved:
+            stats_lock = getattr(self, "_stats_lock", None)
+            if stats_lock is None:
+                self._stats_cache = {}
+            else:
+                with stats_lock:
+                    self._stats_cache = {
+                        path: value for path, value in self._stats_cache.items()
+                        if Path(path).exists()}
+        return moved
 
     def _auto_recover(self):
         """Restart an interrupted Outcome worker without any user action.
