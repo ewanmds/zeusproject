@@ -893,28 +893,12 @@ class HyperliquidSpreadBot:
                 requested_at = 0.0
             st.drain_started_at = (min(now, requested_at)
                                    if requested_at > 0 else now)
-        started = st.drain_started_at
-        exit_started = float(getattr(self, "exit_started", 0.0) or 0.0)
-        if exit_started > 0:
-            started = min(started, exit_started)
-        drain_age = now - started
-        hard = drain_age >= self.cfg.rotation_taker_hard_after_sec
-        forced = (not hard) and drain_age >= self.cfg.rotation_taker_force_after_sec
-        if hard:
-            max_spread = None
-        else:
-            max_spread = (self.cfg.rotation_taker_force_max_spread_bps if forced
-                          else self.cfg.rotation_taker_max_spread_bps)
-        if (max_spread is not None
-                and (not math.isfinite(st.spread_bps)
-                     or st.spread_bps > max_spread)):
-            st.last_action = (
-                f"rotation dust: spread {st.spread_bps:.1f}bps > "
-                f"{max_spread:.1f}bps" + (" (forced exit)" if forced else ""))
-            return False
-        slip_bps = (self.cfg.rotation_taker_hard_slippage_bps if hard else
-                    self.cfg.rotation_taker_force_slippage_bps if forced else
-                    self.cfg.rotation_taker_slippage_bps)
+        # Dust is not a speculative exit: below the venue minimum the leg
+        # cannot be sold at all, so waiting for a one-tick spread only strands
+        # the rotation. Cross the ask with the hard 25 bps budget; freshness,
+        # depth and cash checks below still gate the order.
+        slip_bps = max(self.cfg.rotation_taker_hard_slippage_bps,
+                       self.cfg.rotation_taker_force_slippage_bps)
         buy_px = round_outcome_buy_px(st.ask * (1.0 + max(0.0, slip_bps) / 10_000.0))
         # A top-up is itself a venue-minimum order. Buying more than the
         # shortfall is deliberate: it guarantees the combined lot can be sold.
@@ -925,20 +909,19 @@ class HyperliquidSpreadBot:
         if buy_qty * buy_px < EXCHANGE_MIN_ORDER_USD:
             st.last_action = "rotation dust: top-up would be below the venue minimum"
             return False
-        if not hard:
-            if (not st.book_asks
-                    or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
-                st.last_action = "rotation dust: ask depth unknown"
-                return False
-            depth = sum(float(sz) for px, sz in st.book_asks
-                        if float(px) <= buy_px + 1e-12)
-            if st.ask_oid:
-                # Our own exit ask will be cancelled before the IOC buy; it is
-                # not counterparty liquidity.
-                depth = max(0.0, depth - float(st.ask_quantity))
-            if depth + 1e-9 < buy_qty:
-                st.last_action = f"rotation dust: ask depth {depth:g} < {buy_qty:g}"
-                return False
+        if (not st.book_asks
+                or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
+            st.last_action = "rotation dust: ask depth unknown"
+            return False
+        depth = sum(float(sz) for px, sz in st.book_asks
+                    if float(px) <= buy_px + 1e-12)
+        if st.ask_oid:
+            # Our own exit ask will be cancelled before the IOC buy; it is
+            # not counterparty liquidity.
+            depth = max(0.0, depth - float(st.ask_quantity))
+        if depth + 1e-9 < buy_qty:
+            st.last_action = f"rotation dust: ask depth {depth:g} < {buy_qty:g}"
+            return False
         reserved = self.funds.reserved_usdc() if getattr(self, "funds", None) else 0.0
         free = max(0.0, getattr(self, "available_usdc", 0.0) - reserved)
         if st.bid_oid:
@@ -1050,6 +1033,15 @@ class HyperliquidSpreadBot:
         drain_age = now - started
         if drain_age < self.cfg.rotation_taker_after_sec:
             return False
+        qty = float(math.floor(st.position))
+        if qty < 1:
+            st.last_action = "rotation taker: residual below one lot"
+            return False
+        if qty * st.bid < EXCHANGE_MIN_ORDER_USD:
+            # A sub-minimum leg cannot be sold at all. Top it up now instead of
+            # waiting for a one-tick spread: a few dollars of top-up is cheaper
+            # than stalling the rotation (and the whole auto group) for minutes.
+            return self.maybe_rotation_dust_topup(st, now)
         hard = drain_age >= self.cfg.rotation_taker_hard_after_sec
         forced = (not hard) and drain_age >= self.cfg.rotation_taker_force_after_sec
         if hard:
@@ -1068,15 +1060,6 @@ class HyperliquidSpreadBot:
                 f"rotation maker: spread {st.spread_bps:.1f}bps > "
                 f"{max_spread:.1f}bps" + (" (forced exit)" if forced else ""))
             return False
-        qty = float(math.floor(st.position))
-        if qty < 1:
-            st.last_action = "rotation taker: residual below one lot"
-            return False
-        if qty * st.bid < EXCHANGE_MIN_ORDER_USD:
-            # A partial ask fill can leave less than the venue minimum. Sellable
-            # dust is not allowed to survive a rotation: buy the minimum lot,
-            # then let the next pass sell the combined position at the bid.
-            return self.maybe_rotation_dust_topup(st, now)
         slip_bps = (self.cfg.rotation_taker_hard_slippage_bps if hard else
                     self.cfg.rotation_taker_force_slippage_bps if forced else
                     self.cfg.rotation_taker_slippage_bps)

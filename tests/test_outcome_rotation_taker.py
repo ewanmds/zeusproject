@@ -152,6 +152,19 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertEqual(st.position, 25.0)
         self.assertIn("topping up", st.last_action)
 
+    def test_dust_is_topped_up_even_across_a_wide_spread(self):
+        st = self.state(position=5, bid=.5, ask=.52)
+        st.book_asks = [(.52, 100.0)]
+        st.book_depth_ts = time.time()
+        self.exchange.order.return_value = {
+            "status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": "20.0", "avgPx": "0.52", "oid": 97}}]}}}
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        order = self.exchange.order.call_args.kwargs
+        self.assertTrue(order["is_buy"])
+        self.assertGreaterEqual(order["limit_px"], .52)
+        self.assertEqual(st.position, 25.0)
+
     def test_residual_below_the_minimum_reports_residue_not_a_sale(self):
         st = self.state(position=6)
         state, reason = self.bot.execution_status(st)

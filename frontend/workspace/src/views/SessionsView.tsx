@@ -450,7 +450,8 @@ export function SessionsView({
                           <Icon name="info" size={14} />
                           {s.reason}
                           {(s.unsellable_qty ?? 0) > 0 &&
-                            s.dust_usd != null && (
+                            s.dust_usd != null &&
+                            !/résidu/i.test(s.reason || "") && (
                               <>
                                 {" · résidu "}
                                 {s.unsellable_qty} token(s) ({usd(s.dust_usd)})
