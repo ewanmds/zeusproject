@@ -27,7 +27,8 @@ class RotationTakerExitTests(unittest.TestCase):
         self.bot = make_bot()
         self.bot.cfg.rotation_file = str(self.drain)
         self.bot.running = True
-        self.bot.safety = SafetyLatch(strict_maker_spot=True)
+        self.bot.safety = SafetyLatch(strict_maker_spot=True,
+                                       opening_allowed=lambda: False)
         self.bot.safety.phase = "running"
         self.bot.exchange = self.bot.safety.wrap(self.exchange)
         self.bot.sync_account = Mock(return_value=True)
