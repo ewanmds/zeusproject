@@ -320,14 +320,15 @@ class BotConfig:
     inventory_stop_bps: float = 200.0
     inventory_drain_timeout_sec: float = 90.0
     inventory_exit_slippage_bps: float = 50.0
-    # Auto rotation stays maker-only during the first ten minutes. The taker
-    # below is the hard deadline; it never fires earlier on a wide book.
-    rotation_taker_after_sec: float = 600.0
+    # A low-fill Auto rotation may cross the spread once the passive drain has
+    # had a fair chance and the book is tight (one displayed tick, 0.003% at
+    # typical outcome prices). Rapid recycling keeps the volume engine going.
+    rotation_taker_after_sec: float = 12.0
     rotation_taker_max_spread_bps: float = 0.3
     rotation_taker_slippage_bps: float = 0.0
-    # Legacy soft-force window; kept at the same ten-minute deadline so a
-    # rotation cannot cross a wide spread earlier.
-    rotation_taker_force_after_sec: float = 600.0
+    # Second chance after two minutes; the spread gate is unchanged, so a wide
+    # book is still never crossed at a loss.
+    rotation_taker_force_after_sec: float = 120.0
     rotation_taker_force_max_spread_bps: float = 0.3
     rotation_taker_force_slippage_bps: float = 0.0
     # A drain that never finds a tight book must not block the logical session
