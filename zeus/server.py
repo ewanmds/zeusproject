@@ -119,7 +119,7 @@ class WorldcupStartRequest(BaseModel):
     inventory_drain_timeout_sec: float = Field(default=90, ge=15, le=600, allow_inf_nan=False)
     # A low-fill Auto rotation may cross only a one-tick spread, and never
     # deeper than the best bid (0.003% at typical outcome prices).
-    rotation_taker_after_sec: float = Field(default=12, ge=3, le=120, allow_inf_nan=False)
+    rotation_taker_after_sec: float = Field(default=600, ge=3, le=3600, allow_inf_nan=False)
     rotation_taker_max_spread_bps: float = Field(default=0.3, ge=0.1, le=100, allow_inf_nan=False)
     rotation_taker_slippage_bps: float = Field(default=0, ge=0, le=50, allow_inf_nan=False)
     selection_mode: Literal["manual", "auto"] = "manual"
