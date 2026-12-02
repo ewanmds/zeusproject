@@ -449,6 +449,14 @@ export function SessionsView({
                         <p className="session-reason">
                           <Icon name="info" size={14} />
                           {s.reason}
+                          {(s.unsellable_qty ?? 0) > 0 &&
+                            s.dust_usd != null && (
+                              <>
+                                {" · résidu "}
+                                {s.unsellable_qty} token(s) ({usd(s.dust_usd)})
+                                sous le minimum $10 : top-up avant vente
+                              </>
+                            )}
                         </p>
                       )}
                       {error?.id === s.id && (

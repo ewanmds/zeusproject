@@ -13,7 +13,11 @@ export function sessionStatus(
   session: Pick<
     Session,
     "running" | "stale" | "cleanup_confirmed" | "state" | "phase"
-  > & { exit_requested?: boolean; stop_reason?: string },
+  > &
+    Partial<Pick<Session, "quotes" | "unsellable_qty" | "dust_usd">> & {
+      exit_requested?: boolean;
+      stop_reason?: string;
+    },
   workspaceStale: boolean,
 ): { tone: StatusTone; label: string } {
   const phaseLabel =
@@ -44,11 +48,24 @@ export function sessionStatus(
     return { tone: "degraded", label: "Vérification" };
   const makerExit =
     session.phase === "draining" || session.exit_requested === true;
-  if (makerExit && session.running)
-    return {
-      tone: "maintenance",
-      label: session.state === "Ask working" ? "Ask" : "Vente",
-    };
+  if (makerExit && session.running) {
+    if (session.state === "Ask working")
+      return { tone: "maintenance", label: "Ask" };
+    // "Draining inventory" only says the worker wants to exit. It does not
+    // prove a sell order exists: a residual below the venue minimum cannot be
+    // posted at all. Read the live quote so the badge never claims a sale
+    // which the exchange does not have.
+    const askWorking = (session.quotes ?? []).some(
+      (quote) =>
+        quote &&
+        quote.ask_price != null &&
+        Number(quote.ask_size) > 0,
+    );
+    if (askWorking) return { tone: "maintenance", label: "Vente" };
+    if ((session.unsellable_qty ?? 0) > 0 || (session.dust_usd ?? 0) > 0)
+      return { tone: "degraded", label: "Nettoyage" };
+    return { tone: "maintenance", label: "Attente vente" };
+  }
   if (session.running)
     return {
       tone: "online",
