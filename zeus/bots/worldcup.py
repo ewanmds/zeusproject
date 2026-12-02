@@ -385,6 +385,9 @@ class MarketState:
     last_inventory_exit: Dict[str, Any] = field(default_factory=dict)
     drain_started_at: float = 0.0
     rotation_taker_retry_at: float = 0.0
+    rotation_topup_attempts: int = 0
+    rotation_topup_at: float = 0.0
+    rotation_topup_cooldown_at: float = 0.0
     inventory_stop_until: float = 0.0
     margin_used: float = 0.0
     last_action: str = "waiting"
@@ -836,6 +839,153 @@ class HyperliquidSpreadBot:
             pass
         return 0.0
 
+    def maybe_rotation_dust_topup(self, st: MarketState, now: Optional[float] = None) -> bool:
+        """Lift a sub-$10 rotation residual above the venue minimum, then sell it.
+
+        The venue rejects a sell below $10, so a partial ask fill can otherwise
+        strand an unsellable balance when the leg rotates. Buying the minimum
+        lot is the only way to make that balance sellable. This is a narrow
+        taker buy, authorized by ``rotation_topup_scope`` and only while an
+        automatic low-fill rotation is draining.
+        """
+        if (not self.cfg.worldcup or not self.cfg.live or not self.running
+                or self.safety.stopped.is_set() or self.safety.phase != "running"):
+            return False
+        if (getattr(self.safety, "manual_stop_requested", False)
+                or getattr(self.cfg, "resume_exit", False)
+                or (self.cfg.stop_file and os.path.exists(self.cfg.stop_file))):
+            # Manual/terminal exits keep their own close path; never top up.
+            return False
+        intent = self._rotation_taker_intent()
+        if not intent:
+            return False
+        now = time.time() if now is None else now
+        qty = float(math.floor(max(0.0, st.position)))
+        value = qty * max(0.0, st.bid)
+        if qty < 1 or value >= EXCHANGE_MIN_ORDER_USD:
+            return False
+        if getattr(st, "rotation_topup_attempts", 0) >= 3:
+            if now < getattr(st, "rotation_topup_cooldown_at", 0.0):
+                st.last_action = "rotation dust: top-up limit reached, cooling down"
+                return False
+            # A thin book can whittle the lot below $10 more than once. Stop
+            # paying top-ups for a while, then retry instead of stranding dust
+            # or rotating with inventory.
+            st.rotation_topup_attempts = 0
+            st.rotation_topup_cooldown_at = now + 60.0
+        if now - float(getattr(st, "rotation_topup_at", 0.0) or 0.0) < 8.0:
+            # A filled IOC can briefly outrun the REST balance. Never buy a
+            # second top-up while the first one may still be settling.
+            st.last_action = "rotation dust: top-up settling"
+            return False
+        receipt = st.book_received_at or st.last_book_ts
+        if (not st.has_bbo or not receipt
+                or now - receipt > max(1.0, self.cfg.stale_sec)):
+            st.last_action = "rotation dust: awaiting a fresh book"
+            return False
+        if st.drain_started_at <= 0:
+            try:
+                requested_at = float(intent.get("requested_at") or 0.0)
+            except (TypeError, ValueError):
+                requested_at = 0.0
+            st.drain_started_at = (min(now, requested_at)
+                                   if requested_at > 0 else now)
+        started = st.drain_started_at
+        exit_started = float(getattr(self, "exit_started", 0.0) or 0.0)
+        if exit_started > 0:
+            started = min(started, exit_started)
+        drain_age = now - started
+        forced = drain_age >= self.cfg.rotation_taker_force_after_sec
+        max_spread = (self.cfg.rotation_taker_force_max_spread_bps if forced
+                      else self.cfg.rotation_taker_max_spread_bps)
+        if not math.isfinite(st.spread_bps) or st.spread_bps > max_spread:
+            st.last_action = (
+                f"rotation dust: spread {st.spread_bps:.1f}bps > "
+                f"{max_spread:.1f}bps" + (" (forced exit)" if forced else ""))
+            return False
+        slip_bps = (self.cfg.rotation_taker_force_slippage_bps if forced
+                    else self.cfg.rotation_taker_slippage_bps)
+        buy_px = round_outcome_buy_px(st.ask * (1.0 + max(0.0, slip_bps) / 10_000.0))
+        # A top-up is itself a venue-minimum order. Buying more than the
+        # shortfall is deliberate: it guarantees the combined lot can be sold.
+        buy_qty = max(1, math.ceil(EXCHANGE_MIN_ORDER_USD / buy_px))
+        shortfall = EXCHANGE_MIN_ORDER_USD - (qty + buy_qty) * max(0.0, st.bid)
+        if shortfall > 0:
+            buy_qty += math.ceil(shortfall / max(st.bid, 1e-9))
+        if buy_qty * buy_px < EXCHANGE_MIN_ORDER_USD:
+            st.last_action = "rotation dust: top-up would be below the venue minimum"
+            return False
+        if (not st.book_asks
+                or now - (st.book_depth_ts or 0.0) > max(1.0, self.cfg.stale_sec)):
+            st.last_action = "rotation dust: ask depth unknown"
+            return False
+        depth = sum(float(sz) for px, sz in st.book_asks
+                    if float(px) <= buy_px + 1e-12)
+        if depth + 1e-9 < buy_qty:
+            st.last_action = f"rotation dust: ask depth {depth:g} < {buy_qty:g}"
+            return False
+        reserved = self.funds.reserved_usdc() if getattr(self, "funds", None) else 0.0
+        free = max(0.0, getattr(self, "available_usdc", 0.0) - reserved)
+        if st.bid_oid:
+            free += st.bid_quantity * st.quoted_bid
+        if buy_qty * buy_px > free + 1e-9:
+            st.last_action = "rotation dust: insufficient USDC for the top-up"
+            return False
+        if st.bid_oid or st.ask_oid:
+            if now < st.rotation_taker_retry_at:
+                st.last_action = "rotation dust: taker cooldown"
+                return False
+            self.cancel_all("rotation dust top-up", [st.spec.symbol])
+            st.rotation_taker_retry_at = now + max(
+                15.0, 2.0 * self.cfg.rotation_taker_after_sec)
+            if st.reconcile_required or st.bid_oid or st.ask_oid:
+                st.reconcile_required = True
+                st.last_action = "rotation dust: pulling quotes before the top-up"
+                return True
+            st.pending_until = 0.0
+        if st.reconcile_required:
+            if now >= max(st.pending_until, getattr(self, "account_retry_at", 0.0)):
+                st.pending_until = now + 0.5
+                self.sync_account(force=True)
+            return True
+        if now < st.pending_until:
+            return False
+        before = st.position
+        st.rotation_topup_attempts = getattr(st, "rotation_topup_attempts", 0) + 1
+        st.rotation_topup_at = now
+        st.pending_until = now + 1.0
+        st.last_action = (f"rotation dust: topping up {buy_qty:g} @ {buy_px:g} "
+                          f"(residual ${value:.2f} < ${EXCHANGE_MIN_ORDER_USD:.0f})")
+        self.safety.rotation_topup_requested = True
+        try:
+            with self.safety.rotation_topup_scope():
+                result = self._submit_order(
+                    name=st.spec.symbol, is_buy=True, sz=buy_qty, limit_px=buy_px,
+                    order_type={"limit": {"tif": "Ioc"}}, reduce_only=False)
+            self.stats.orders_sent += 1
+        except SubmissionSkipped as exc:
+            st.last_action = safe_error(exc)
+            return True
+        except Exception as exc:
+            st.reconcile_required = True
+            st.last_error = safe_error(exc)
+            st.pending_until = now + 2.0
+            return True
+        filled = self._ioc_filled_qty(result)
+        if filled > 0:
+            with self.lock:
+                if abs(st.position - before) < 1e-9:
+                    st.position = round_size(before + filled, st.spec.sz_decimals)
+                    st.available_position = round_size(
+                        max(0.0, float(st.available_position) + filled),
+                        st.spec.sz_decimals)
+        # Do not send a second top-up while the first fill may still be
+        # settling. The next pass reconciles the account before re-evaluating.
+        st.reconcile_required = True
+        st.pending_until = now + 2.0
+        self.sync_account(force=True)
+        return True
+
     def maybe_rotation_taker_exit(self, st: MarketState, now: Optional[float] = None) -> bool:
         """Finish a stalled low-fill rotation with one bounded IOC sell.
 
@@ -854,6 +1004,9 @@ class HyperliquidSpreadBot:
         now = time.time() if now is None else now
         if st.position < 1.0:
             st.drain_started_at = 0.0
+            st.rotation_topup_attempts = 0
+            st.rotation_topup_at = 0.0
+            st.rotation_topup_cooldown_at = 0.0
             if st.reconcile_required and now >= max(st.pending_until, getattr(self, "account_retry_at", 0.0)):
                 # The exit filled. Confirm the flat balance immediately so the
                 # rotation can stop and open the next market without waiting
@@ -890,9 +1043,14 @@ class HyperliquidSpreadBot:
                 f"{max_spread:.1f}bps" + (" (forced exit)" if forced else ""))
             return False
         qty = float(math.floor(st.position))
-        if qty < 1 or qty * st.bid < EXCHANGE_MIN_ORDER_USD:
-            st.last_action = "rotation taker: residual below the venue minimum"
+        if qty < 1:
+            st.last_action = "rotation taker: residual below one lot"
             return False
+        if qty * st.bid < EXCHANGE_MIN_ORDER_USD:
+            # A partial ask fill can leave less than the venue minimum. Sellable
+            # dust is not allowed to survive a rotation: buy the minimum lot,
+            # then let the next pass sell the combined position at the bid.
+            return self.maybe_rotation_dust_topup(st, now)
         slip_bps = (self.cfg.rotation_taker_force_slippage_bps if forced
                     else self.cfg.rotation_taker_slippage_bps)
         min_px = st.bid * (1.0 - max(0.0, slip_bps) / 10_000.0)
@@ -1971,6 +2129,9 @@ class HyperliquidSpreadBot:
                         state.avg_entry_px = 0.0
                         state.entry_basis_source = 'unknown'
                         state.drain_started_at = 0.0
+                        state.rotation_topup_attempts = 0
+                        state.rotation_topup_at = 0.0
+                        state.rotation_topup_cooldown_at = 0.0
                     elif entry_notionals.get(state.spec.balance_coin, 0) > 0:
                         state.avg_entry_px = entry_notionals[state.spec.balance_coin] / state.position
                         state.entry_basis_source = 'exchange'
@@ -2620,22 +2781,27 @@ class HyperliquidSpreadBot:
     def finish_rotation_if_flat(self) -> None:
         if not self.rotation_requested() or not self.running or self.safety.phase != "running":
             return
+        auto_rotation = bool(self._rotation_taker_intent())
         with self.safety.lock:
             with self.lock:
                 blocked = any(
                     s.reconcile_required or s.bid_oid
-                    or (s.ask_oid and self.residual_dust(s) is None)
-                    or (s.position > 1e-9 and self.residual_dust(s) is None)
+                    or (s.ask_oid and (auto_rotation or self.residual_dust(s) is None))
+                    or (s.position > 1e-9
+                        and ((auto_rotation and s.position >= 1.0)
+                             or self.residual_dust(s) is None))
                     for s in self.states.values())
                 if blocked:
                     return
             # Independent exchange confirmation after cancellations. Shutdown
             # sees a flat account, so rotation requires no taker liquidation.
-            # A provably unsellable residual is suppressed and journaled.
+            # An automatic rotation never leaves sellable dust behind: the
+            # top-up assist runs until the position is gone.
             rows = self._cleanup_snapshot()
             if any(position for _, position, _ in rows):
                 return
-            self.status = "rotation: flat or unsellable dust, stop verified"
+            self.status = ("rotation: flat, stop verified" if auto_rotation
+                           else "rotation: flat or unsellable dust, stop verified")
             self.request_stop()
 
     def _prepare_spot_request(self, st, previous):

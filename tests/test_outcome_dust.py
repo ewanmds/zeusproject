@@ -149,6 +149,23 @@ class DustRotationCompletionTests(unittest.TestCase):
         bot.request_stop.assert_called_once()
         self.assertIn('dust', bot.status)
 
+    def test_auto_rotation_waits_until_the_dust_is_fully_sold(self):
+        bot = make_bot()
+        bot.rotation_requested = lambda: True
+        bot.running = True
+        bot.safety = SimpleNamespace(lock=threading.RLock(), phase='running')
+        bot.states = {'#101': DustAndPartialBidTests().state(5)}
+        bot._rotation_taker_intent = lambda: {
+            'next_market': '#202', 'reason': 'low executed $/min'}
+        bot.sync_account = Mock(return_value=True)
+        bot._cleanup_snapshot = Mock(return_value=[('#101', 0.0, [])])
+        bot.request_stop = Mock()
+        bot.finish_rotation_if_flat()
+        bot.request_stop.assert_not_called()
+        bot.states['#101'].position = 0
+        bot.finish_rotation_if_flat()
+        bot.request_stop.assert_called_once()
+
 
 class FlatVerificationDustTests(unittest.TestCase):
     def test_only_journaled_unsellable_dust_passes_flat_verification(self):

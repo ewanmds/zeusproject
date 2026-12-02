@@ -132,11 +132,84 @@ class RotationTakerExitTests(unittest.TestCase):
         self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
         self.exchange.order.assert_not_called()
 
-    def test_unsellable_residual_is_never_sent(self):
+    def test_unsellable_residual_is_topped_up_instead_of_rotated(self):
         st = self.state(position=5)
+        st.book_asks = [(.50001, 100.0)]
+        st.book_depth_ts = time.time()
+        self.exchange.order.return_value = {
+            "status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": "20.0", "avgPx": "0.50001", "oid": 98}}]}}}
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        order = self.exchange.order.call_args.kwargs
+        self.assertTrue(order["is_buy"])
+        self.assertEqual(order["sz"], 20.0)
+        self.assertEqual(order["order_type"], {"limit": {"tif": "Ioc"}})
+        self.assertTrue(self.bot.safety.rotation_topup_requested)
+        self.assertEqual(st.position, 25.0)
+        self.assertIn("topping up", st.last_action)
+
+    def test_topup_then_the_next_pass_sells_the_whole_lot(self):
+        st = self.state(position=5)
+        st.book_asks = [(.50001, 100.0)]
+        st.book_depth_ts = time.time()
+        self.exchange.order.return_value = {
+            "status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": "20.0", "avgPx": "0.50001", "oid": 98}}]}}}
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        st.reconcile_required = False
+        st.pending_until = 0.0
+        st.book_bids = [(.5, 100.0)]
+        st.book_depth_ts = time.time()
+        self.exchange.order.return_value = {
+            "status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": "25.0", "avgPx": "0.5", "oid": 99}}]}}}
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        order = self.exchange.order.call_args.kwargs
+        self.assertFalse(order["is_buy"])
+        self.assertEqual(order["sz"], 25.0)
+        self.assertEqual(st.position, 0)
+
+    def test_topup_waits_for_ask_depth(self):
+        st = self.state(position=5)
+        st.book_asks = [(.50001, 5.0)]
+        st.book_depth_ts = time.time()
         self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
         self.exchange.order.assert_not_called()
-        self.assertIn("minimum", st.last_action)
+        self.assertIn("depth", st.last_action)
+
+    def test_topup_does_not_repeat_while_the_fill_is_settling(self):
+        st = self.state(position=5)
+        st.book_asks = [(.50001, 100.0)]
+        st.book_depth_ts = time.time()
+        self.exchange.order.return_value = {
+            "status": "ok", "response": {"data": {"statuses": [
+                {"filled": {"totalSz": "20.0", "avgPx": "0.50001", "oid": 98}}]}}}
+        self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
+        st.position = 5  # a lagging REST snapshot
+        st.reconcile_required = False
+        st.pending_until = 0.0
+        self.exchange.order.reset_mock()
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
+        self.assertIn("settling", st.last_action)
+
+    def test_topup_is_bounded(self):
+        st = self.state(position=5)
+        st.book_asks = [(.50001, 100.0)]
+        st.book_depth_ts = time.time()
+        st.rotation_topup_attempts = 3
+        st.rotation_topup_cooldown_at = time.time() + 60
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
+        self.assertIn("limit reached", st.last_action)
+
+    def test_manual_stop_never_buys_a_topup(self):
+        st = self.state(position=5)
+        st.book_asks = [(.50001, 100.0)]
+        st.book_depth_ts = time.time()
+        self.bot.safety.manual_stop_requested = True
+        self.assertFalse(self.bot.maybe_rotation_taker_exit(st))
+        self.exchange.order.assert_not_called()
 
     def test_stale_book_blocks_a_taker_decision(self):
         st = self.state()
@@ -200,6 +273,24 @@ class RotationTakerSafetyGateTests(unittest.TestCase):
             gate.assert_allowed_action("order", kwargs=sell)
             for blocked in ({**sell, "is_buy": True},
                             {**sell, "order_type": {"limit": {"tif": "Gtc"}}}):
+                with self.assertRaises(SubmissionSkipped):
+                    gate.assert_allowed_action("order", kwargs=blocked)
+
+    def test_ioc_topup_requires_both_the_flag_and_scope(self):
+        gate = SafetyLatch(strict_maker_spot=True)
+        gate.phase = "running"
+        gate.opening_allowed = lambda: False  # an automatic rotation is draining
+        buy = dict(is_buy=True, order_type={"limit": {"tif": "Ioc"}},
+                   reduce_only=False)
+        with self.assertRaises(SubmissionSkipped):
+            gate.assert_allowed_action("order", kwargs=buy)
+        gate.rotation_topup_requested = True
+        with self.assertRaises(SubmissionSkipped):
+            gate.assert_allowed_action("order", kwargs=buy)
+        with gate.rotation_topup_scope():
+            gate.assert_allowed_action("order", kwargs=buy)
+            for blocked in ({**buy, "is_buy": False},
+                            {**buy, "order_type": {"limit": {"tif": "Alo"}}}):
                 with self.assertRaises(SubmissionSkipped):
                     gate.assert_allowed_action("order", kwargs=blocked)
 

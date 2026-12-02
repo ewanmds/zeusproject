@@ -105,14 +105,14 @@ class OutcomeRotation:
         if known_qty and qty > 1e-9:
             if (isinstance(unsellable, (int, float)) and not isinstance(unsellable, bool)
                     and math.isfinite(unsellable) and qty - unsellable <= 1e-9):
-                return ''  # only a provably unsellable residual: rotation may proceed
+                return ''  # the drain tops this residual up and sells it
             if current.get('book_price_known') is False:
                 return "Rotation: vérification du prix"
             if abs(position) < 1e-9:
                 return "Rotation: vérification du prix"
         if abs(position) > 1e-9:
             if known_qty and qty > 1e-9 and abs(position) < 10.0:
-                return ''  # venue minimum: this residual cannot be sold
+                return ''  # the drain tops this residual up and sells it
             return "Rotation différée: vente de l'inventaire en cours"
         return ''
 

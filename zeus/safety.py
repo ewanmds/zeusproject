@@ -219,6 +219,7 @@ class SafetyLatch:
         self.manual_stop_requested = False
         self.manual_taker_close_requested = False
         self.rotation_taker_close_requested = False
+        self.rotation_topup_requested = False
         self.phase = "connecting"
         self.error = ""
         self.cleanup_error = ""
@@ -333,6 +334,22 @@ class SafetyLatch:
         finally:
             self.local.rotation_close = previous
 
+    @contextmanager
+    def rotation_topup_scope(self):
+        """Narrow capability for the rotation dust top-up.
+
+        A sub-$10 residual cannot be sold. This scope permits exactly one IOC
+        buy which lifts that residual above the venue minimum so the rotation
+        exit can sell the whole lot; it never unlocks passive entries or
+        market orders.
+        """
+        previous = getattr(self.local, "rotation_topup", False)
+        self.local.rotation_topup = True
+        try:
+            yield
+        finally:
+            self.local.rotation_topup = previous
+
     def assert_allowed_action(self, name, args=(), kwargs=None):
         """Final-send policy check, independent of the strategy's quote builder.
 
@@ -367,6 +384,8 @@ class SafetyLatch:
         manual = self.manual_stop_requested and getattr(self.local,"manual_close",False)
         rotation_taker = (getattr(self.local, "rotation_close", False)
                           and self.rotation_taker_close_requested)
+        rotation_topup = (getattr(self.local, "rotation_topup", False)
+                          and self.rotation_topup_requested)
         closing_only = self.stopped.is_set() or getattr(self.local,"cleanup",False)
         for order_type,reduce_only,is_buy in requests:
             if self.strict_maker_spot:
@@ -375,13 +394,15 @@ class SafetyLatch:
                 taker_close = ((manual_close or rotation_taker)
                                and is_buy is False
                                and order_type == {'limit': {'tif': 'Ioc'}})
-                if closing_only and not taker_close:
+                taker_topup = (rotation_topup and is_buy is True
+                               and order_type == {'limit': {'tif': 'Ioc'}})
+                if closing_only and not (taker_close or taker_topup):
                     raise SubmissionSkipped("Outcome hard shutdown blocks new orders; resume the maker exit explicitly")
                 if is_buy not in (True, False) or not isinstance(is_buy, bool):
                     raise SubmissionSkipped("Outcome orders require an explicit buy/sell direction")
-                if is_buy and not self.opening_allowed():
+                if is_buy and not self.opening_allowed() and not taker_topup:
                     raise SubmissionSkipped("Outcome maker exit requested; new purchases are blocked")
-                if taker_close:
+                if taker_close or taker_topup:
                     continue
             elif closing_only and reduce_only is not True:
                 raise SubmissionSkipped("A stopped passive session permits only explicit reduce-only closing orders")
