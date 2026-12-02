@@ -63,7 +63,7 @@ export function sessionStatus(
     );
     if (askWorking) return { tone: "maintenance", label: "Vente" };
     if ((session.unsellable_qty ?? 0) > 0 || (session.dust_usd ?? 0) > 0)
-      return { tone: "degraded", label: "Nettoyage" };
+      return { tone: "degraded", label: "Résidu" };
     return { tone: "maintenance", label: "Attente vente" };
   }
   if (session.running)

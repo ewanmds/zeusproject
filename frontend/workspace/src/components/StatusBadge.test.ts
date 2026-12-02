@@ -50,7 +50,7 @@ describe("session status evidence", () => {
         },
         false,
       ),
-    ).toEqual({ tone: "degraded", label: "Nettoyage" });
+    ).toEqual({ tone: "degraded", label: "Résidu" });
   });
   it("waits for a sale when no ask is working and nothing is dust", () => {
     expect(
