@@ -140,6 +140,7 @@ export function useWorkspace() {
       reconnect = 0,
       reconnectAttempt = 0,
       socketFrameAt = 0,
+      wsFailures = 0,
       polling = false;
     const accept = (value: Snapshot) => {
       if (alive && generation === epoch.current && store.accept(value)) {
@@ -179,7 +180,14 @@ export function useWorkspace() {
     };
     const scheduleReconnect = () => {
       if (!alive || reconnect) return;
-      const delay = Math.min(30000, 1000 * 2 ** Math.min(reconnectAttempt, 5));
+      wsFailures += 1;
+      if (wsFailures >= 3) {
+        // A filtered direct socket must not loop forever. REST polling is
+        // already running and a page reload retries the socket cleanly.
+        setConnection("polling");
+        return;
+      }
+      const delay = Math.min(10000, 1000 * 2 ** Math.min(reconnectAttempt, 3));
       reconnectAttempt += 1;
       reconnect = window.setTimeout(() => {
         reconnect = 0;
@@ -226,6 +234,7 @@ export function useWorkspace() {
           if (d.type === "workspace" && (accept(d) || store.fromCurrentSource(d))) {
             socketFrameAt = Date.now();
             reconnectAttempt = 0;
+            wsFailures = 0;
             setConnection("live");
           } else if (d.type === "delayed") {
             void poll();
@@ -259,7 +268,7 @@ export function useWorkspace() {
         setConnection("polling");
         scheduleReconnect();
       }
-      if (now - store.received > 1500) void poll();
+      if (now - store.received > 900) void poll();
     }, 1000);
     const balanceTimer = window.setInterval(funds, 20000);
     const visible = () => {
