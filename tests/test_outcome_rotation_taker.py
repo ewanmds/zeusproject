@@ -261,6 +261,8 @@ class RotationTakerExitTests(unittest.TestCase):
             "requested_at": time.time() - 20,
             "reason": "inventory stop 250bps >= 200bps"}), encoding="utf-8")
         st = self.state(bid=.50, ask=.52, drain_age=20.0)
+        st.avg_entry_px = .55
+        st.inventory_loss_at = time.time() - 10
         self.bot.exit_reason = "inventory stop 250bps >= 200bps"
         self.bot.exit_started = time.time() - 20
         self.assertTrue(self.bot.maybe_rotation_taker_exit(st))
@@ -274,6 +276,8 @@ class RotationTakerExitTests(unittest.TestCase):
             "requested_at": time.time() - 2,
             "reason": "inventory stop 250bps >= 200bps"}), encoding="utf-8")
         st = self.state(bid=.50, ask=.52, drain_age=2.0)
+        st.avg_entry_px = .55
+        st.inventory_loss_at = time.time() - 2
         self.bot.exit_reason = "inventory stop 250bps >= 200bps"
         self.bot.exit_started = time.time() - 2
         self.assertFalse(self.bot.maybe_rotation_taker_exit(st))

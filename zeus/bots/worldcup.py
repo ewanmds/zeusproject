@@ -391,6 +391,7 @@ class MarketState:
     rotation_topup_attempts: int = 0
     rotation_topup_at: float = 0.0
     rotation_topup_cooldown_at: float = 0.0
+    inventory_loss_at: float = 0.0
     inventory_stop_until: float = 0.0
     margin_used: float = 0.0
     last_action: str = "waiting"
@@ -770,8 +771,11 @@ class HyperliquidSpreadBot:
         if notional >= 2.0 and st.avg_entry_px > 0 and mark > 0:
             loss_bps = (st.avg_entry_px - mark) / st.avg_entry_px * 10_000.0
             if loss_bps >= self.cfg.inventory_stop_bps:
+                if st.inventory_loss_at <= 0:
+                    st.inventory_loss_at = now
                 return (f"inventory stop {loss_bps:.0f}bps >= "
                         f"{self.cfg.inventory_stop_bps:.0f}bps")
+            st.inventory_loss_at = 0.0
         if not self.rotation_requested():
             st.drain_started_at = 0.0
             return None
@@ -1013,22 +1017,32 @@ class HyperliquidSpreadBot:
         if (not self.cfg.worldcup or not self.cfg.live or not self.running
                 or self.safety.stopped.is_set() or self.safety.phase != "running"):
             return False
+        now = time.time() if now is None else now
         rotation_intent = self._rotation_taker_intent()
-        risk_reason = str(getattr(self, "exit_reason", "") or "")
-        risk_exit = risk_reason.lower().startswith("inventory stop")
-        if not rotation_intent and not risk_exit:
+        risk = False
+        if st.position >= 1.0 and st.avg_entry_px > 0 and st.has_bbo:
+            mark = st.mid if st.mid > 0 else st.bid
+            if mark > 0 and st.position * mark >= 2.0:
+                loss_bps = (st.avg_entry_px - mark) / st.avg_entry_px * 10_000.0
+                risk = loss_bps >= self.cfg.inventory_stop_bps
+        if risk:
+            if st.inventory_loss_at <= 0:
+                st.inventory_loss_at = now
+        else:
+            st.inventory_loss_at = 0.0
+        if not rotation_intent and not risk:
             return False
+        risk_reason = "inventory stop" if risk else str(getattr(self, "exit_reason", "") or "")
         intent = rotation_intent
         if not intent:
             intent = {"requested_at": getattr(self, "exit_started", 0.0),
                       "reason": risk_reason}
-        risk = not rotation_intent
-        now = time.time() if now is None else now
         if st.position < 1.0:
             st.drain_started_at = 0.0
             st.rotation_topup_attempts = 0
             st.rotation_topup_at = 0.0
             st.rotation_topup_cooldown_at = 0.0
+            st.inventory_loss_at = 0.0
             if st.reconcile_required and now >= max(st.pending_until, getattr(self, "account_retry_at", 0.0)):
                 # The exit filled. Confirm the flat balance immediately so the
                 # rotation can stop and open the next market without waiting
@@ -1054,8 +1068,7 @@ class HyperliquidSpreadBot:
             started = min(started, exit_started)
         drain_age = now - started
         if risk:
-            risk_started = float(getattr(self, "exit_started", 0.0) or 0.0)
-            if not risk_started or now - risk_started < 5.0:
+            if st.inventory_loss_at <= 0 or now - st.inventory_loss_at < 5.0:
                 return False
         if drain_age < self.cfg.rotation_taker_after_sec and not risk:
             return False
