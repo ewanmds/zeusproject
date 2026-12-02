@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Zeus journal archive periodically
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+Persistent=true
+Unit=zeus-journal-archive.service
+
+[Install]
+WantedBy=timers.target

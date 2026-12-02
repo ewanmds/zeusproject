@@ -1,0 +1,11 @@
+[Unit]
+Description=Archive old Zeus Outcome session journals
+After=network.target
+
+[Service]
+Type=oneshot
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/home/ec2-user/zeusproject
+ExecStart=/home/ec2-user/zeusproject/.venv-workspace/bin/python deploy/archive_outcome_journals.py
+Nice=10
