@@ -233,6 +233,9 @@ def round_size(size: float, sz_decimals: int) -> float:
 # whole-token (sz_decimals=0), so a small residual can be impossible to sell.
 EXCHANGE_MIN_ORDER_USD = 10.0
 UNSELLABLE_TOKENS_WITHOUT_MARK = 10  # 10 * 0.99999 < $10
+# A sub-minimum lot cannot be sold at all. Top it up shortly after the drain
+# starts, independently of the (much longer) maker-first taker deadline.
+DUST_TOPUP_AFTER_SEC = 12.0
 
 
 def round_px_wire(px: float) -> float:
@@ -320,9 +323,9 @@ class BotConfig:
     inventory_stop_bps: float = 200.0
     inventory_drain_timeout_sec: float = 90.0
     inventory_exit_slippage_bps: float = 50.0
-    # A rotation crosses a one-tick book after 12s, like the November build.
-    # A wider book stays maker-only until the hard deadline below.
-    rotation_taker_after_sec: float = 12.0
+    # Auto rotation stays maker-only during the first ten minutes. The taker
+    # below is the hard deadline; it never fires earlier on a wide book.
+    rotation_taker_after_sec: float = 600.0
     rotation_taker_max_spread_bps: float = 0.3
     rotation_taker_slippage_bps: float = 0.0
     # Legacy soft-force window; kept at the same ten-minute deadline so a
@@ -935,7 +938,7 @@ class HyperliquidSpreadBot:
                 return False
             self.cancel_all("rotation dust top-up", [st.spec.symbol])
             st.rotation_taker_retry_at = now + max(
-                15.0, 2.0 * self.cfg.rotation_taker_after_sec)
+                15.0, 2.0 * DUST_TOPUP_AFTER_SEC)
             if st.reconcile_required or st.bid_oid or st.ask_oid:
                 st.reconcile_required = True
                 st.last_action = "rotation dust: pulling quotes before the top-up"
@@ -1031,17 +1034,20 @@ class HyperliquidSpreadBot:
         if exit_started > 0:
             started = min(started, exit_started)
         drain_age = now - started
-        if drain_age < self.cfg.rotation_taker_after_sec:
-            return False
         qty = float(math.floor(st.position))
         if qty < 1:
             st.last_action = "rotation taker: residual below one lot"
             return False
         if qty * st.bid < EXCHANGE_MIN_ORDER_USD:
-            # A sub-minimum leg cannot be sold at all. Top it up now instead of
-            # waiting for a one-tick spread: a few dollars of top-up is cheaper
-            # than stalling the rotation (and the whole auto group) for minutes.
-            return self.maybe_rotation_dust_topup(st, now)
+            # A sub-minimum leg cannot be sold at all. Top it up shortly after
+            # the drain starts, independently of the maker-first taker
+            # deadline: a few dollars of top-up is cheaper than stalling the
+            # rotation (and the whole auto group) for minutes.
+            if drain_age >= DUST_TOPUP_AFTER_SEC:
+                return self.maybe_rotation_dust_topup(st, now)
+            return False
+        if drain_age < self.cfg.rotation_taker_after_sec:
+            return False
         hard = drain_age >= self.cfg.rotation_taker_hard_after_sec
         forced = (not hard) and drain_age >= self.cfg.rotation_taker_force_after_sec
         if hard:

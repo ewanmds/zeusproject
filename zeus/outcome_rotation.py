@@ -202,14 +202,28 @@ class OutcomeRotation:
         scanner.configure(outcomes._build_rows(meta, templates, mids))
         self.catalog_refreshed = time.time()
 
-    @staticmethod
-    def _account_leg(group, session_id, current):
+    def _account_leg(self, group, session_id, current):
         """Account a finished leg once, even across a crash/relaunch."""
         if session_id in group.setdefault("accounted", set()):
             return
-        group["pnl_carry"] = group.get("pnl_carry", 0) + float(current.get("net_pnl") or 0)
-        group["volume_carry"] = group.get("volume_carry", 0) + float(current.get("volume_usd") or 0)
+        volume = float(current.get("volume_usd") or 0)
+        net = float(current.get("net_pnl") or 0)
+        group["pnl_carry"] = group.get("pnl_carry", 0) + net
+        group["volume_carry"] = group.get("volume_carry", 0) + volume
         group["accounted"].add(session_id)
+        market = str(current.get("market") or "")
+        config = group.get("config") or {}
+        cost_per_m = (-net/volume*1e6) if volume > 0 else 0.0
+        if (market and volume > 0
+                and cost_per_m >= float(config.get("auto_market_loss_per_m", 500))):
+            # A leg that lost more than the fee floor is a bad market: keep it
+            # out of the rotation for a while instead of re-entering it every
+            # five minutes and losing again.
+            cooldowns = group.setdefault("cooldown", {})
+            cooldowns[market] = max(cooldowns.get(market, 0), time.time() + float(
+                config.get("auto_market_loss_cooldown_sec", 2700)))
+            results = group.setdefault("market_results", {}).setdefault(market, {})
+            results["last_cost_per_m"] = round(cost_per_m, 1)
 
     def _current_bot(self, group_id, status):
         """Follow a recovery successor so the logical group never gets lost."""
