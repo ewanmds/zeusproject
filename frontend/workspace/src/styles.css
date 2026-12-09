@@ -1404,11 +1404,16 @@ tbody tr:last-child td {
   padding: 12px;
   font-size: 10px;
   color: var(--subtle);
-  margin-bottom: 19px;
+  margin-bottom: 8px;
 }
 .agent-address code {
   color: var(--text);
   font-size: 10px;
+}
+.agent-expiry {
+  margin: 0 0 19px;
+  font-size: 11px;
+  color: var(--subtle);
 }
 .text-link {
   display: flex;

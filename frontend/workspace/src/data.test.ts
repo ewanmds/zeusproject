@@ -3,6 +3,7 @@ import {
   SnapshotStore,
   usd,
   clock,
+  day,
   api,
   setCSRF,
   invalidateIdentity,
@@ -139,5 +140,11 @@ describe("financial display", () => {
     expect(usd(0)).toBe("$0.00");
     expect(usd(-0.0048)).toContain("0.0048");
     expect(clock(125)).toBe("00:02:05");
+  });
+  it("renders an agent expiry as a short day", () => {
+    expect(day(null)).toBe("—");
+    expect(day(0)).toBe("—");
+    expect(day(NaN)).toBe("—");
+    expect(day(Date.UTC(2026, 0, 15, 12) / 1000)).toMatch(/janv/);
   });
 });

@@ -3,8 +3,9 @@ import { FeedbackButton } from "../components/FeedbackButton";
 import { WalletCard } from "../components/workspace/WalletPanel";
 import { SessionStepper } from "../components/layout";
 import { InlineAlert } from "../components/feedback";
-import { short } from "../data";
+import { short, day } from "../data";
 import type { AccountProps } from "../viewTypes";
+const AGENT_WARNING_SEC = 3 * 24 * 3600;
 export function AccountView({
   actionError,
   owner,
@@ -16,6 +17,11 @@ export function AccountView({
   setNotice,
   setWalletModal,
 }: AccountProps) {
+  const agent = w.balance?.agent || w.identity?.agent;
+  const expires = agent?.expires ?? 0;
+  const expired = !!agent && expires > 0 && expires <= Date.now() / 1000;
+  const expiringSoon =
+    ready && expires > 0 && expires - Date.now() / 1000 <= AGENT_WARNING_SEC;
   return (
     <>
       <div className="page-heading">
@@ -49,12 +55,18 @@ export function AccountView({
             <h2>
               Connecté.
               <br />
-              {ready ? "Prêt à lancer." : "Une dernière étape."}
+              {ready
+                ? "Prêt à lancer."
+                : expired
+                  ? "Agent expiré."
+                  : "Une dernière étape."}
             </h2>
             <p>
               {ready
                 ? "Votre agent de trading est autorisé pour ce compte."
-                : "Autorisez un agent dédié à Zeus pour permettre aux bots de placer et d’annuler leurs ordres."}
+                : expired
+                  ? "Votre agent a expiré : aucun bot ne peut signer d’ordre. Réautorisez-le par une simple signature, sans transfert de fonds."
+                  : "Autorisez un agent dédié à Zeus pour permettre aux bots de placer et d’annuler leurs ordres."}
             </p>
             <div className="permission-list">
               <span>
@@ -65,23 +77,37 @@ export function AccountView({
                 <Icon name={ready ? "check" : "clock"} size={16} />
                 {ready
                   ? "Agent de trading vérifié"
-                  : "Autorisation à signer dans votre wallet"}
+                  : expired
+                    ? "Agent expiré — réautorisation requise"
+                    : "Autorisation à signer dans votre wallet"}
               </span>
               <span>
                 <Icon name="shield" size={16} />
                 Clé principale conservée dans votre wallet
               </span>
             </div>
-            {(w.balance?.agent || w.identity?.agent) && (
+            {agent && (
               <div className="agent-address">
                 <span>Agent</span>
-                <code>
-                  {short((w.balance?.agent || w.identity?.agent)!.address)}
-                </code>
-                <span className={ready ? "positive" : "gold"}>
-                  {ready ? "Autorisé" : "À vérifier"}
+                <code>{short(agent.address)}</code>
+                <span
+                  className={ready ? "positive" : expired ? "negative" : "gold"}
+                >
+                  {ready ? "Autorisé" : expired ? "Expiré" : "À vérifier"}
                 </span>
               </div>
+            )}
+            {agent && expires > 0 && (
+              <p className="agent-expiry">
+                {ready
+                  ? `Expire le ${day(expires)}.`
+                  : `A expiré le ${day(expires)}.`}
+              </p>
+            )}
+            {expiringSoon && (
+              <InlineAlert>
+                {`Votre agent expire le ${day(expires)}. Renouvelez-le avant cette date : passé ce délai, les sessions en cours s’arrêtent.`}
+              </InlineAlert>
             )}
             <FeedbackButton
               className="button primary full"
@@ -90,10 +116,24 @@ export function AccountView({
               loading={busy === "agent"}
               loadingLabel="Autorisation en cours"
             >
-              {ready ? "Préparer une session" : "Autoriser le trading"}
+              {ready
+                ? "Préparer une session"
+                : expired
+                  ? "Réautoriser l’agent"
+                  : "Autoriser le trading"}
               <Icon name="arrow" size={17} />
             </FeedbackButton>
             {actionError && <InlineAlert>{actionError}</InlineAlert>}
+            {expiringSoon && (
+              <button
+                className="text-link"
+                onClick={authorize}
+                disabled={!!busy}
+              >
+                Renouveler l’agent maintenant
+                <Icon name="refresh" size={13} />
+              </button>
+            )}
             <button className="text-link" onClick={w.refresh}>
               Actualiser l’autorisation
               <Icon name="refresh" size={13} />

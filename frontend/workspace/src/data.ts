@@ -152,3 +152,12 @@ export const clock = (value: number) => {
     .map((v) => String(v).padStart(2, "0"))
     .join(":");
 };
+/** Unix seconds to a short French day, for expiries and deadlines. */
+export const day = (value: number | null | undefined) =>
+  !value || !Number.isFinite(value) || value <= 0
+    ? "—"
+    : new Date(value * 1000).toLocaleDateString("fr-FR", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      });
