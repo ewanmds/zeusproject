@@ -477,6 +477,35 @@ class WorkspaceTests(unittest.TestCase):
         # Re-preparing would rotate the signing key under the live worker.
         self.assertEqual(self.client.post('/api/v2/agent/prepare', json={}).status_code, 409)
 
+    def test_prepare_is_allowed_when_the_agent_is_dead_and_sessions_stale(self):
+        self.login(self.client, self.a)
+        self.authorize(self.client, self.a)
+        manager = self.app.state.runtimes.manager(self.a.address.lower())
+        manager.rows.append(dict(
+            session_id=uuid.uuid4().hex, market='#101', market_name='Test',
+            config={}, running=False, phase='blocked', cleanup_confirmed=False,
+            accounting_complete=True, started=time.time(), volume_usd=0,
+            fees=0, fills=0, net_pnl=0, position_usd=0))
+        self.app.state.runtimes.invalidate(self.a.address.lower())
+        dead = {'address': '0x0', 'status': 'authorization_required', 'expires': 0}
+        with patch.object(self.app.state.accounts, 'verify', return_value=dead):
+            # An expired agent cannot sign: re-authorizing is the only way out,
+            # so stale unconfirmed sessions must not deadlock the account.
+            self.assertEqual(self.client.post('/api/v2/agent/prepare', json={}).status_code, 200)
+
+    def test_prepare_stays_strict_when_the_agent_state_is_unknown(self):
+        self.login(self.client, self.a)
+        self.authorize(self.client, self.a)
+        manager = self.app.state.runtimes.manager(self.a.address.lower())
+        manager.rows.append(dict(
+            session_id=uuid.uuid4().hex, market='#101', market_name='Test',
+            config={}, running=False, phase='blocked', cleanup_confirmed=False,
+            accounting_complete=True, started=time.time(), volume_usd=0,
+            fees=0, fills=0, net_pnl=0, position_usd=0))
+        self.app.state.runtimes.invalidate(self.a.address.lower())
+        with patch.object(self.app.state.accounts, 'verify', side_effect=RuntimeError('offline')):
+            self.assertEqual(self.client.post('/api/v2/agent/prepare', json={}).status_code, 409)
+
     def test_only_proven_prelaunch_rejection_can_be_dismissed(self):
         self.login(self.client,self.a)
         body={'strategy':'outcome','order_usd':25,'position_cap':200}

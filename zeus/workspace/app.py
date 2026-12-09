@@ -293,8 +293,16 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
     @app.post('/api/v2/agent/prepare')
     def prepare(who=Depends(mutation)):
         # Re-preparing rotates the agent key (or its nonce) under any live or
-        # unresolved worker. Stop and verify those sessions first.
-        if any(r['running'] or not r['cleanup_confirmed'] for r in runtimes.snapshot(who['wallet'])['sessions']):
+        # unresolved worker. Stop and verify those sessions first -- unless the
+        # current agent is already unusable. An expired or revoked agent cannot
+        # sign anything, so refusing to re-authorize while its interrupted
+        # sessions remain unconfirmed would deadlock the account forever.
+        try:
+            usable = (accounts.verify(who['wallet']) or {}).get('status') == 'ready'
+        except Exception:
+            usable = True  # Unknown exchange state: keep the strict guard.
+        if usable and any(r['running'] or not r['cleanup_confirmed']
+                          for r in runtimes.snapshot(who['wallet'])['sessions']):
             raise HTTPException(409, 'Stop and verify the running sessions before re-authorizing the agent')
         return accounts.prepare(who['wallet'])
 
