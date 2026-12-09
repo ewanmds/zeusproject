@@ -99,9 +99,9 @@ export function AccountView({
             )}
             {agent && expires > 0 && (
               <p className="agent-expiry">
-                {ready
-                  ? `Expire le ${day(expires)}.`
-                  : `A expiré le ${day(expires)}.`}
+                {expired
+                  ? `A expiré le ${day(expires)}.`
+                  : `Expire le ${day(expires)}.`}
               </p>
             )}
             {expiringSoon && (
