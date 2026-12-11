@@ -18,8 +18,9 @@ class BoostedTests(unittest.TestCase):
         self.assertEqual(estimated_cost(-1), 100)
         self.assertEqual(estimated_cost(-6.6), 380)
         self.assertIsNone(estimated_cost(float("nan")))
-        self.assertFalse(entry_allowed(.5, .50030, 7.68))
-        self.assertTrue(entry_allowed(.5, .50035, 7.68))
+        # Target 170 $/M keeps a touch spread from about 5.3 bps upward.
+        self.assertFalse(entry_allowed(.5, .50024, 7.68))
+        self.assertTrue(entry_allowed(.5, .50028, 7.68))
         self.assertFalse(entry_allowed(.5, .50035, None))
 
     def test_estimated_turnover_beats_raw_volume_with_long_queue(self):
@@ -58,7 +59,7 @@ class BoostedTests(unittest.TestCase):
         bot = make_bot(boosted=True, boosted_scales=[1, 1], boosted_fee_bps=7.68)
         st = MarketState(MarketSpec("#101", 0, balance_coin="+101"))
         st.update_bbo(.5, .5004)
-        with patch("zeus.outcome_costs.maker_profile", side_effect=[.000384, .0005, None]):
+        with patch("zeus.outcome_costs.maker_profile", side_effect=[.000384, .0006, None]):
             self.assertIsNone(bot.risk_block_reason(st, closing_inventory=False))
             for _ in range(2):
                 self.assertIn("Boosted", bot.risk_block_reason(st, closing_inventory=False))
@@ -118,6 +119,6 @@ class BoostedRotationTests(unittest.TestCase):
             owner.start.assert_not_called()
             group = rotation.groups["group"]
             self.assertEqual(group["state"], "draining")
-            self.assertIn("100 $/M", group["reason"])
+            self.assertIn("170 $/M", group["reason"])
             self.assertFalse(group["cancelled"])
             rotation.close()

@@ -3,11 +3,12 @@ import math
 
 from zeus.outcome_costs import net_edge_bps
 
-TARGET = 100
+TARGET = 170
 # Allow one bp of adverse movement per round trip. This is an assumption,
 # not a measured markout or a guarantee that both touches will execute.
 BUFFER_BPS = 1.0
-NO_MARKET = "Boosted : aucun marché libre avec un coût estimé ≤ 100 $/M et du flux dans les deux sens."
+NO_MARKET = ("Boosted : aucun marché libre avec un coût estimé ≤ %g $/M "
+             "et du flux dans les deux sens." % TARGET)
 
 
 def estimated_cost(edge_bps):
@@ -58,7 +59,7 @@ def rank_markets(rows, order_usd, *, observed=False):
             except (TypeError, KeyError, ArithmeticError, ValueError):
                 pass
             reason = ("Frais indisponibles" if cost is None else
-                      "Coût estimé > 100 $/M" if cost > TARGET else
+                      "Coût estimé > %g $/M" % TARGET if cost > TARGET else
                       "Flux insuffisant" if not speed else "")
             row.update(auto_eligible=not reason, eligibility_reason=reason or "Admissible")
         if observed or row["auto_eligible"]:

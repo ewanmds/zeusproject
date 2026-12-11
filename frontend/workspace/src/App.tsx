@@ -786,7 +786,7 @@ export default function App() {
                   {reviewOutcome
                     ? reviewManual
                       ? `Manuel · ${reviewMarket} · ${reviewSide}`
-                      : (review.config.selection_mode === "boosted" ? "Outcome Boosted · cible 100 $/M · " : "Sélection Auto · ") + reviewSide
+                      : (review.config.selection_mode === "boosted" ? "Outcome Boosted · cible 170 $/M · " : "Sélection Auto · ") + reviewSide
                     : review.config.market}
                 </dd>
               </div>
