@@ -372,6 +372,18 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(frame['sessions'][0]['id'],own['sessions'][0]['id'])
         finally: other.close()
 
+    def test_boosted_launch_preserves_size_cap_and_maker_mode(self):
+        self.login(self.client, self.a)
+        self.authorize(self.client, self.a)
+        payload = dict(strategy='outcome', selection_mode='boosted', manual_auto_rotate=False,
+                       side='no', order_usd=70, position_cap=120)
+        r = self.client.post('/api/v2/sessions', json=payload, headers={'Idempotency-Key':'boosted-launch-test-001'})
+        self.assertEqual(r.json()['phase'], 'confirmed', r.text)
+        cfg = self.app.state.runtimes.manager(self.a.address.lower()).rows[0]['config']
+        self.assertTrue(cfg['boosted'])
+        self.assertEqual((cfg['selection_mode'], cfg['exec_mode']), ('auto', 'maker'))
+        self.assertEqual((cfg['order_size_usd'], cfg['max_position_usd']), (70, 120))
+
     def test_idempotent_launch_and_changed_payload_conflict(self):
         self.login(self.client,self.a);self.authorize(self.client,self.a)
         payload={'strategy':'outcome','order_usd':25,'position_cap':200};headers={'Idempotency-Key':'same-command-key-123'}

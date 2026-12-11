@@ -517,8 +517,13 @@ class OutcomeRotation:
             if group is None:
                 return
             results = dict(group.get("market_results", {}))
-        ranked = sorted(snapshot["candidates"],
-                        key=lambda r: candidate_rank(r, results, now))
+        if config.get("boosted"):
+            from zeus.outcome_boosted import rank_markets
+            snapshot = {**snapshot, "candidates": rank_markets(snapshot["candidates"], config["order_size_usd"])}
+            ranked = snapshot["candidates"]
+        else:
+            ranked = sorted(snapshot["candidates"],
+                            key=lambda r: candidate_rank(r, results, now))
         top = next((r for r in ranked if r["market"] not in busy
                     and r["market"] != current["market"]
                     and self.candidate_allowed(group_id, r["market"], now)), None)
@@ -611,9 +616,14 @@ class OutcomeRotation:
             # Old worker is dead and exchange cleanup is confirmed. start()
             # reselects from a fresh scanner snapshot and preserves budgets.
             if top is None:
-                # Never end the logical session on its own. Wait for the next
-                # eligible market; the user keeps the Stop control.
-                group["reason"] = "Rotation: flat, waiting for eligible flow"
+                if config.get("boosted"):
+                    from zeus.outcome_boosted import TARGET
+                    group["reason"] = ("Rotation Boosted: aucun marché à ≤ %g $/M avec du flux, "
+                                       "attente d'un marché libre" % TARGET)
+                else:
+                    # Never end the logical session on its own. Wait for the next
+                    # eligible market; the user keeps the Stop control.
+                    group["reason"] = "Rotation: flat, waiting for eligible flow"
                 return
             group["wait_since"] = 0.0
             group["launch_failures"] = 0

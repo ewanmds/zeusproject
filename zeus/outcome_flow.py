@@ -580,12 +580,17 @@ class OutcomeFlowScanner:
                     # still needs a recent receipt for admission.
                     if 0 < bp < ap < 1 and book_age <= 60 and exchange_age >= -1:
                         book_usable = True
-                        item['spread_bps'] = 10000*(ap-bp)/((ap+bp)/2)
+                        item.update(bid=bp, ask=ap, spread_bps=10000*(ap-bp)/((ap+bp)/2))
                         item['book_age_sec'] = book_age
                         if metric:
                             coverage = max(1/6, min(1, float(metric.get('active_bins_1m', 0))/6))
                             sell_tokens = (metric.get('sell_tokens_1m') or 0)*coverage
                             buy_tokens = (metric.get('buy_tokens_1m') or 0)*coverage
+                            # Same touch queues and two-way flow as the proxy
+                            # above, published for Boosted's cycle estimate.
+                            item.update(bid_queue_tokens=bq, ask_queue_tokens=aq,
+                                        sell_flow_into_bid_tokens_min=sell_tokens,
+                                        buy_flow_tokens_min=buy_tokens)
                             if sell_tokens > 0 and buy_tokens > 0:
                                 item['queue_proxy_sec'] = max(
                                     60*(bq+order_usd/bp)/sell_tokens,
@@ -613,7 +618,9 @@ class OutcomeFlowScanner:
             if approved:
                 # Fee estimates belong to this tenant's full scan.
                 for key in ('spread_bps', 'queue_proxy_sec', 'net_touch_edge_bps',
-                            'maker_close_fee_bps', 'fees_covered', 'rank'):
+                            'maker_close_fee_bps', 'fees_covered', 'rank', 'bid', 'ask',
+                            'bid_queue_tokens', 'ask_queue_tokens', 'sell_flow_into_bid_tokens_min',
+                            'buy_flow_tokens_min'):
                     if approved.get(key) is not None:
                         item[key] = approved.get(key)
                 reason = 'Admissible'

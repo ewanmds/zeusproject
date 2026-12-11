@@ -181,7 +181,7 @@ export default function App() {
     if (!valid) return;
     let alive = true;
     const timers = { full: 0, observed: 0 };
-    const query = `side=${draft.side}&order_usd=${draft.order_usd}&spread_bps=${draft.spread_bps}`;
+    const query = `side=${draft.side}&order_usd=${draft.order_usd}&spread_bps=${draft.spread_bps}&boosted=${draft.selection_mode === "boosted"}`;
     const refresh = async (observed: boolean) => {
       try {
         if (!document.hidden) {
@@ -786,7 +786,7 @@ export default function App() {
                   {reviewOutcome
                     ? reviewManual
                       ? `Manuel · ${reviewMarket} · ${reviewSide}`
-                      : "Sélection Auto · " + reviewSide
+                      : (review.config.selection_mode === "boosted" ? "Outcome Boosted · cible 100 $/M · " : "Sélection Auto · ") + reviewSide
                     : review.config.market}
                 </dd>
               </div>

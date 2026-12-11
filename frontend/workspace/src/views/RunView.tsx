@@ -65,6 +65,7 @@ export function RunView({
   const block = formBlockReason(draft, available);
   const quick = quickAmounts(draft, available);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const boosted = draft.strategy === "outcome" && draft.selection_mode === "boosted";
   const manual = draft.strategy === "outcome" && draft.selection_mode === "manual";
   const outcomeOptions = markets
     .filter((market) => market?.key)
@@ -209,15 +210,18 @@ export function RunView({
                   value={draft.selection_mode ?? "auto"}
                   options={[
                     { value: "auto", label: "Auto" },
+                    { value: "boosted", label: "Boosted" },
                     { value: "manual", label: "Manuel" },
                   ]}
                   onValueChange={(mode) =>
-                    update("selection_mode", mode as "auto" | "manual")
+                    update("selection_mode", mode as "auto" | "manual" | "boosted")
                   }
                 />
                 <span className="field-hint">
                   {manual
                     ? "Choisissez vous-même le marché, y compris un sous-marché d'événement."
+                    : boosted
+                      ? "Outcome Boosted · cible 100 $/M. Priorité aux allers-retours maker rapides. Estimation avec 1 bp de marge, sans garantie. Moins de marchés possibles."
                     : "Le scanner choisit le meilleur marché éligible."}
                 </span>
               </div>
@@ -527,6 +531,10 @@ export function RunView({
                                 title={m.eligibility_reason ?? ""}
                               >
                                 {scannerStatus(m)}
+                                {boosted && Number.isFinite(m.boosted_cost) &&
+                                  " · " + m.boosted_cost.toFixed(0) + " $/M estimés"}
+                                {boosted && m.auto_eligible && Number.isFinite(m.boosted_usd_min) &&
+                                  " · " + m.boosted_usd_min.toFixed(1) + " $/min estimés pour le bot"}
                               </small>
                             </>
                           ),
@@ -534,7 +542,7 @@ export function RunView({
                         },
                         {
                           id: "volume",
-                          label: "USD/min",
+                          label: boosted ? "Marché $/min" : "USD/min",
                           render: (m) => <LiveAmount value={m.volume_usd_1m} />,
                           sort: (m) => m.volume_usd_1m,
                         },
@@ -581,7 +589,7 @@ export function RunView({
                 {draft.strategy === "outcome"
                   ? manual
                     ? selectedOutcomeLabel || "À sélectionner"
-                    : "Sélection Auto"
+                    : boosted ? "Outcome Boosted · 100 $/M visés" : "Sélection Auto"
                   : draft.market || "À sélectionner"}
               </dd>
             </div>

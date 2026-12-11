@@ -540,13 +540,19 @@ class OutcomeSupervisor:
                 raise ValueError("Automatic flow selection requires Maker / post-only")
             snapshot = scanner.snapshot(request.outcome_side or "no", request.order_size_usd,
                                         request.auto_max_spread_bps, account=account)
-            busy = {b["market"] for b in self.status()["bots"]
-                    if b.get("running") or not b.get("cleanup_confirmed")}
-            selection = next((r for r in snapshot["candidates"] if r["market"] not in busy
-                              and self.rotation.candidate_allowed(rotation_group, r["market"])), None)
             if not snapshot["ready"]:
                 raise ValueError(snapshot.get('reason') or snapshot.get('error')
                                  or "No eligible recent two-way flow within the spread and depth limits. Wait for observation.")
+            busy = {b["market"] for b in self.status()["bots"]
+                    if b.get("running") or not b.get("cleanup_confirmed")}
+            eligible = [r for r in snapshot["candidates"] if r["market"] not in busy
+                        and self.rotation.candidate_allowed(rotation_group, r["market"])]
+            if request.boosted:
+                from zeus.outcome_boosted import NO_MARKET, rank_markets
+                eligible = rank_markets(eligible, request.order_size_usd)
+                if not eligible:
+                    raise ValueError(NO_MARKET)
+            selection = next(iter(eligible), None)
             if selection is None:
                 raise ValueError("Tous les marchés éligibles sont déjà occupés par une session")
             selected = selection["market"]
@@ -567,6 +573,12 @@ class OutcomeSupervisor:
         if not account or not (context.private_key if context else os.getenv("PRIVATE_KEY_OUTCOME", "").strip()):
             raise ValueError("Outcome requires WALLET_ADDRESS_OUTCOME and PRIVATE_KEY_OUTCOME in .env")
         public = request.model_dump()
+        if request.boosted:
+            if not selection and not seed:
+                raise ValueError("Boosted requires automatic selection")
+            public["boosted_scales"] = ([selection["fee_scale"], selection["deployer_fee_scale"]]
+                                        if selection else (seed or {}).get("boosted_scales"))
+            public["boosted_fee_bps"] = (selection or {}).get("maker_close_fee_bps", (seed or {}).get("boosted_fee_bps"))
         if seed:
             # A recovered leg keeps the logical session identity and may opt
             # back into low-fill rotation even with an explicit market.
@@ -1155,6 +1167,8 @@ class OutcomeSupervisor:
             raise ValueError("Attribution incomplète: aucune exposition publiée par cette session; réconciliation manuelle requise")
         seed = {key: old.get(key) for key in ("exposure_started", "owned_oids", "cloids", "pending_cloids")
                 if key in old}
+        seed["boosted_scales"] = config.get("boosted_scales")
+        seed["boosted_fee_bps"] = config.get("boosted_fee_bps")
         seed["resume_from"] = session_id
         seed['attribution_started'] = self._attribution_started(old, [row for _, row in self.records()])
         seed["group_id"] = config.get("auto_group_id") or session_id

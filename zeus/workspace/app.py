@@ -77,8 +77,8 @@ class Launch(Input):
     position_cap: float = Field(ge=10.5, le=10000000, allow_inf_nan=False)
     market: str = Field(default='', max_length=64)
     side: Literal['yes', 'no'] = 'no'
-    # Outcome only: auto (scanner) or manual (the user picked the first market).
-    selection_mode: Literal['auto', 'manual'] = 'auto'
+    # Outcome only: auto (scanner), boosted (cost target) or manual.
+    selection_mode: Literal['auto', 'manual', 'boosted'] = 'auto'
     manual_auto_rotate: bool = False
     spread_bps: float = Field(default=10, gt=0, le=100, allow_inf_nan=False)
     offset_bps: float = Field(default=1, ge=0, lt=10000, allow_inf_nan=False)
@@ -330,7 +330,7 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
 
     @app.get('/api/v2/scanner')
     async def scanner(side: Literal['no', 'yes'] = 'no', order_usd: float = 25,
-                      spread_bps: float = 10, who=Depends(identity)):
+                      spread_bps: float = 10, boosted: bool = False, who=Depends(identity)):
         if not 10.5 <= order_usd <= 1000000 or not 0 < spread_bps <= 100: raise HTTPException(422)
         from zeus.server import public_catalogs
         from zeus.outcome_flow import scanner
@@ -342,12 +342,17 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
         result = await asyncio.to_thread(scanner.snapshot, side, order_usd, spread_bps, account=who['wallet'])
         busy = await asyncio.to_thread(runtimes.outcome_busy_markets, who['wallet'])
         result['candidates'] = [m for m in result.get('candidates', []) if m['market'] not in busy]
+        if boosted and result['candidates']:
+            from zeus.outcome_boosted import rank_markets, NO_MARKET
+            result['candidates'] = rank_markets(result['candidates'], order_usd)
+            if not result['candidates']:
+                result['reason'] = NO_MARKET
         result['ready'] = bool(result['candidates'])
         return result
 
     @app.get('/api/v2/scanner/observed')
     def scanner_observed(side: Literal['no', 'yes'] = 'no', order_usd: float = 25,
-                         spread_bps: float = 10, who=Depends(identity)):
+                         spread_bps: float = 10, boosted: bool = False, who=Depends(identity)):
         if not 10.5 <= order_usd <= 1000000 or not 0 < spread_bps <= 100:
             raise HTTPException(422)
         from zeus.outcome_flow import scanner
@@ -356,6 +361,9 @@ def create_app(settings=None, *, accounts_factory=HyperliquidAccounts, manager_f
         for row in result['observed_markets']:
             if row['market'] in busy:
                 row.update(auto_eligible=False, eligibility_reason=busy[row['market']])
+        if boosted:
+            from zeus.outcome_boosted import rank_markets
+            result['observed_markets'] = rank_markets(result['observed_markets'], order_usd, observed=True)
         return result
 
     @app.post('/api/v2/sessions/preview')
