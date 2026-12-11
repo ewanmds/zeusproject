@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
 
+from zeus.outcome_boosted import rank_markets
 from zeus.outcome_flow import OutcomeFlowScanner, flow_metrics
 
 
@@ -42,6 +43,15 @@ class ModerateFlowTests(unittest.TestCase):
         self.assertEqual(candidate['volume_usd_1m'], 200)
         self.assertEqual(result['order_usd'], 110)
         self.assertEqual(result['min_depth_usd'], 110)
+
+    def test_candidate_carries_the_touch_queues_boosted_ranking_needs(self):
+        # Without the queues and two-way flow, Boosted selection cannot
+        # estimate executable turnover and rejects every candidate at launch.
+        result = self.run_scan(self.scanner(), book=self.book(ask='.5006'), spread_bps=20)
+        candidate = result['candidates'][0]
+        ranked = rank_markets([candidate], 110)
+        self.assertEqual([row['market'] for row in ranked], ['#101'])
+        self.assertGreater(ranked[0]['boosted_usd_min'], 0)
 
     def test_trade_age_boundary_is_45_seconds_and_two_way_activity_is_still_recent(self):
         for age, expected in ((45, True), (46, False)):

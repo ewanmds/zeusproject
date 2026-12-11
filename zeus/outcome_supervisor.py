@@ -547,6 +547,10 @@ class OutcomeSupervisor:
                     if b.get("running") or not b.get("cleanup_confirmed")}
             eligible = [r for r in snapshot["candidates"] if r["market"] not in busy
                         and self.rotation.candidate_allowed(rotation_group, r["market"])]
+            if not eligible:
+                # Report the real filter: quoting constraints are evaluated
+                # below, on markets that are actually free.
+                raise ValueError("Tous les marchés éligibles sont déjà occupés par une session")
             if request.boosted:
                 from zeus.outcome_boosted import NO_MARKET, rank_markets
                 eligible = rank_markets(eligible, request.order_size_usd)

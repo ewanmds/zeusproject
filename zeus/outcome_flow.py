@@ -802,6 +802,12 @@ class OutcomeFlowScanner:
                     depth_bid_usd=bq*bid, depth_ask_usd=aq*ask,
                     book_updated_at=book_now if live else (
                         received if received is not None else float(book['time'])/1000),
+                    # Published for the Boosted cycle estimate at launch:
+                    # without the touch queues and two-way flow, selection
+                    # cannot rank executable turnover and rejects everything.
+                    bid_queue_tokens=bq, ask_queue_tokens=aq,
+                    sell_flow_into_bid_tokens_min=sell_tokens,
+                    buy_flow_tokens_min=buy_tokens,
                     queue_proxy_sec=max(wait_buy, wait_sell))
                 try:
                     item.update(candidate_cost(item, base_rate))
