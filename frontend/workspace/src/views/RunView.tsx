@@ -221,7 +221,7 @@ export function RunView({
                   {manual
                     ? "Choisissez vous-même le marché, y compris un sous-marché d'événement."
                     : boosted
-                      ? "Outcome Boosted · cible 100 $/M. Priorité aux allers-retours maker rapides. Estimation avec 1 bp de marge, sans garantie. Moins de marchés possibles."
+                      ? "Outcome Boosted · cible 170 $/M. Priorité aux allers-retours maker rapides. Estimation avec 1 bp de marge, sans garantie. Moins de marchés possibles."
                     : "Le scanner choisit le meilleur marché éligible."}
                 </span>
               </div>
@@ -589,7 +589,7 @@ export function RunView({
                 {draft.strategy === "outcome"
                   ? manual
                     ? selectedOutcomeLabel || "À sélectionner"
-                    : boosted ? "Outcome Boosted · 100 $/M visés" : "Sélection Auto"
+                    : boosted ? "Outcome Boosted · 170 $/M visés" : "Sélection Auto"
                   : draft.market || "À sélectionner"}
               </dd>
             </div>
