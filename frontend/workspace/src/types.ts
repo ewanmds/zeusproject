@@ -39,7 +39,7 @@ export interface Draft {
   position_cap: number;
   market: string;
   side: "yes" | "no" | null;
-  selection_mode?: "auto" | "manual";
+  selection_mode?: "auto" | "manual" | "boosted";
   manual_auto_rotate?: boolean;
   spread_bps: number;
   offset_bps: number;
@@ -100,6 +100,7 @@ export interface Session {
   available_usdc?: number | null;
   config: Partial<Draft> & {
     order_size_usd?: number;
+    boosted?: boolean;
     outcome_side?: string;
     max_position_usd?: number;
     session_duration_sec?: number | null;

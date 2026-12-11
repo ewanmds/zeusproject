@@ -638,7 +638,9 @@ class OutcomeFlowScanner:
             if approved:
                 # Fee estimates belong to this tenant's full scan.
                 for key in ('spread_bps', 'queue_proxy_sec', 'net_touch_edge_bps',
-                            'maker_close_fee_bps', 'fees_covered', 'rank'):
+                            'maker_close_fee_bps', 'fees_covered', 'rank', 'bid', 'ask',
+                            'bid_queue_tokens', 'ask_queue_tokens', 'sell_flow_into_bid_tokens_min',
+                            'buy_flow_tokens_min'):
                     if approved.get(key) is not None:
                         item[key] = approved.get(key)
                 reason = 'Admissible'

@@ -545,7 +545,7 @@ class OutcomeSupervisor:
             raise ValueError("Outcome sessions are post-only maker only")
         selected = str(request.market or "").strip()
         selection = None
-        policy = account_policy(self.root) if request.selection_mode == "auto" else "legacy"
+        policy = account_policy(self.root) if request.selection_mode == "auto" and not request.boosted else "legacy"
         context = getattr(self.manager, 'account_context', None)
         account = context.account if context else os.getenv("WALLET_ADDRESS_OUTCOME", "").strip()
         if not account or not (context.private_key if context else os.getenv("PRIVATE_KEY_OUTCOME", "").strip()):
@@ -564,6 +564,11 @@ class OutcomeSupervisor:
             busy.update(self.held_outcome_markets(account))
             eligible = [r for r in snapshot["candidates"] if r["market"] not in busy
                         and self.rotation.candidate_allowed(rotation_group, r["market"])]
+            if request.boosted:
+                from zeus.outcome_boosted import NO_MARKET, rank_markets
+                eligible = rank_markets(eligible, request.order_size_usd)
+                if not eligible:
+                    raise ValueError(NO_MARKET)
             if policy != "legacy" and eligible:
                 with self.rotation.lock:
                     results = dict(self.rotation.groups.get(rotation_group, {}).get("market_results", {}))
@@ -595,6 +600,12 @@ class OutcomeSupervisor:
             raise ValueError("Fenêtre Outcome fermée : match ou échéance dans moins de 3 h, en cours, ou horaire invalide")
         public["outcome_entry_cutoff"] = cutoff
         public["outcome_policy"] = policy
+        if request.boosted:
+            if not selection and not seed:
+                raise ValueError("Boosted requires automatic selection")
+            public["boosted_scales"] = ([selection["fee_scale"], selection["deployer_fee_scale"]]
+                                        if selection else (seed or {}).get("boosted_scales"))
+            public["boosted_fee_bps"] = (selection or {}).get("maker_close_fee_bps", (seed or {}).get("boosted_fee_bps"))
         if selection and policy == "shadow":
             public["shadow_market"] = proposed[0]["market"]
         if seed:
@@ -1209,6 +1220,8 @@ class OutcomeSupervisor:
             raise ValueError("Attribution incomplète: aucune exposition publiée par cette session; réconciliation manuelle requise")
         seed = {key: old.get(key) for key in ("exposure_started", "owned_oids", "cloids", "pending_cloids")
                 if key in old}
+        seed["boosted_scales"] = config.get("boosted_scales")
+        seed["boosted_fee_bps"] = config.get("boosted_fee_bps")
         seed["resume_from"] = session_id
         seed['attribution_started'] = self._attribution_started(old, [row for _, row in self.records()])
         seed["group_id"] = config.get("auto_group_id") or session_id

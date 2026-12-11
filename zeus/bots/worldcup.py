@@ -310,6 +310,9 @@ class BotConfig:
     maker_reprice_min_bps: float = 0.0  # Volume mode: reprice on any adverse tick.
     maker_drain_reprice_min_bps: float = 0.0  # Exit asks also follow the touch; taker keeps the spread cap.
     maker_spread_pct: Optional[float] = None  # Total quote spread in percent; None keeps CLI offset pricing.
+    boosted: bool = False
+    boosted_fee_bps: Optional[float] = None
+    boosted_scales: Optional[tuple] = None
     auto_max_spread_bps: Optional[float] = None
     two_sided: bool = False
     full_size_quotes: bool = False
@@ -2357,6 +2360,17 @@ class HyperliquidSpreadBot:
         if (self.cfg.auto_max_spread_bps is not None and not closing_inventory
                 and st.spread_bps > self.cfg.auto_max_spread_bps):
             return f"auto spread {st.spread_bps:.3f}bps > {self.cfg.auto_max_spread_bps:.3f}bps"
+        if self.cfg.boosted and not closing_inventory:
+            from zeus.outcome_boosted import entry_allowed
+            fee = self.cfg.boosted_fee_bps
+            if self.cfg.boosted_scales:
+                from zeus.outcome_costs import closing_rate, maker_profile
+                try:
+                    fee = 10000 * closing_rate(maker_profile(self.cfg.account_address), *self.cfg.boosted_scales)
+                except (TypeError, ValueError):
+                    fee = None
+            if not entry_allowed(self.maker_quote_px(st, True), self.maker_quote_px(st, False), fee):
+                return "Boosted : coût estimé hors cible ou frais indisponibles"
         # Le gate de spread protège le TAKER (croiser un spread large coûte cher).
         # En maker on ne croise jamais: un spread large est au contraire le
         # moment où la quote passive capture le plus.
@@ -2611,7 +2625,7 @@ class HyperliquidSpreadBot:
         partial_ask = (full_size and not sell_qty and st.ask_oid
                        and 0 < st.ask_quantity * st.quoted_ask < EXCHANGE_MIN_ORDER_USD
                        and st.ask_quantity <= min(st.position, st.available_position+held_ask)
-                       and st.quoted_ask > st.bid and not draining and not risk_exit)
+                       and st.quoted_ask > st.bid and not draining and (not risk_exit or self.cfg.boosted))
         if partial_ask:
             requests_out[False] = {"coin": st.spec.symbol, "is_buy": False, "sz": float(st.ask_quantity),
                 "limit_px": st.quoted_ask, "order_type": {"limit": {"tif": "Alo"}}, "reduce_only": False}
@@ -2761,6 +2775,10 @@ class HyperliquidSpreadBot:
         if st.reconcile_required or time.time() < st.pending_until:
             st.pending_reprices.clear()
             st.last_action = "await account reconciliation"
+            return
+        if self.cfg.boosted and st.bid_oid and self.risk_block_reason(st, closing_inventory=False):
+            if self.cfg.live:
+                self.cancel_bilateral_side(st, True, "boosted entry paused")
             return
         plan = self.bilateral_requests(st)
         # Keep overlapping quotes only while the ask leaves a sellable lot.

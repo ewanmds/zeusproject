@@ -35,7 +35,7 @@ def visible_session(row, kind):
     complete = row.get('accounting_complete', True) and not row.get('stale') and all(
         isinstance(row.get(k), (int, float)) and not isinstance(row[k], bool) and math.isfinite(row[k])
         for k in ('volume_usd', 'net_pnl', 'fees', 'fills'))
-    config = {k: cfg.get(k) for k in ('selection_mode', 'exec_mode', 'order_size_usd',
+    config = {k: cfg.get(k) for k in ('selection_mode', 'boosted', 'exec_mode', 'order_size_usd',
               'max_position_usd', 'outcome_side', 'strategy', 'offset_bps', 'auto_max_spread_bps',
               'session_duration_sec', 'target_volume_usd', 'session_expires_at', 'session_stop_loss_usd') if k in cfg}
     reason = (row.get('error') or row.get('cleanup_error')
@@ -334,14 +334,20 @@ class Runtimes:
             manager = self.manager(owner)
             manager.account_context = context
             if payload['strategy'] == 'outcome':
-                req = WorldcupStartRequest(selection_mode='auto', outcome_side=payload['side'], exec_mode='maker',
+                mode = payload.get('selection_mode', 'auto')
+                manual = mode == 'manual'
+                if manual and not payload.get('market'):
+                    raise ValueError('Choisissez un marché Outcome')
+                req = WorldcupStartRequest(selection_mode='manual' if manual else 'auto',
+                      market=payload['market'] if manual else '', boosted=mode == 'boosted',
+                      outcome_side=payload['side'], exec_mode='maker',
                       two_sided=True, full_size_quotes=True, order_size_usd=payload['order_usd'],
                       max_position_usd=payload['position_cap'], auto_max_spread_bps=payload['spread_bps'],
                       # Low fills rotate to the next market. The logical
                       # session stays visible under one auto_group_id; it never
                       # ends unless the user presses Stop. Keep a long enough
                       # window for the post-only queue to actually fill.
-                      auto_rotate=True, auto_rotation_after_sec=180,
+                      auto_rotate=not manual or payload.get('manual_auto_rotate', False), auto_rotation_after_sec=180,
                       session_duration_sec=payload.get('duration_sec'), target_volume_usd=payload.get('target_volume_usd'),
                       session_stop_loss_usd=payload.get('stop_loss_usd', 50))
                 result = manager.start_worldcup(req)

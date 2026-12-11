@@ -377,7 +377,7 @@ export function SessionsView({
                             <div className="session-tags">
                               <span>
                                 {s.strategy === "outcome"
-                                  ? "AUTO OUTCOME"
+                                  ? s.config.boosted ? "OUTCOME BOOSTED" : "AUTO OUTCOME"
                                   : s.strategy.toUpperCase()}
                               </span>
                               <span>Maker</span>

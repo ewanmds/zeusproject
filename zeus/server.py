@@ -109,6 +109,7 @@ class GridStopRequest(BaseModel):
 
 
 class WorldcupStartRequest(BaseModel):
+    boosted: bool = False
     session_duration_sec: Optional[float] = Field(default=None, ge=60, le=2592000, allow_inf_nan=False)
     session_expires_at: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     target_volume_usd: Optional[float] = Field(default=None, ge=10, allow_inf_nan=False)

@@ -126,7 +126,7 @@ export function SessionDetails({ session }: { session: Session }) {
               [
                 "Stratégie",
                 s.strategy === "outcome"
-                  ? "Auto Outcome"
+                  ? s.config.boosted ? "Outcome Boosted" : "Auto Outcome"
                   : s.strategy.toUpperCase(),
               ],
               ["Marché", s.market],
